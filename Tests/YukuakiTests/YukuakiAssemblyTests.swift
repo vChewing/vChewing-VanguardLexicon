@@ -175,4 +175,36 @@ struct YukuakiAssemblyTests {
     try assembler.insertKeys(keys)
     #expect(assembler.assembledText == String(repeating: "字", count: 12))
   }
+
+  @Test("雙元圖在「前前驗詞在場」時仍須命中")
+  func bigramSurvivesNonEmptyAnterior() throws {
+    // `anterior == nil` 的語義是「不限前前驗詞」，不是「前前驗詞必須為空」。
+    // 若把雙元圖與三元圖併成同一個 (previous, anterior) 桶，走到第三個詞時
+    // 狀態的前前驗詞非空，雙元圖即整批失配（丙只能以 -9 的單元圖參賽）。
+    let lexicon = StubLexicon(grams: [
+      unigram("ㄐㄧㄚˇ", "甲", -1),
+      unigram("ㄧˇ", "乙", -1),
+      unigram("ㄅㄧㄥˇ", "丙", -9),
+      unigram("ㄅㄧㄥˇ", "餅", -1),
+      multiGram(["ㄅㄧㄥˇ"], "丙", -0.5, previous: "乙"),
+    ])
+    let assembler = lexicon.assembler()
+    try assembler.insertKeys(["ㄐㄧㄚˇ", "ㄧˇ", "ㄅㄧㄥˇ"])
+    #expect(assembler.assembledText == "甲乙丙")
+  }
+
+  @Test("候選索引快取不改變重複組句的結果")
+  func repeatedAssemblyIsIdempotentWithPlanCache() throws {
+    let lexicon = StubLexicon(grams: [
+      unigram("ㄅㄚ", "八", -3),
+      unigram("ㄅㄚ", "巴", -5),
+      multiGram(["ㄅㄚ"], "巴", -2, previous: "八"),
+    ])
+    let assembler = lexicon.assembler()
+    try assembler.insertKeys(["ㄅㄚ", "ㄅㄚ"])
+    let first = assembler.assembleWithScore()
+    let second = assembler.assembleWithScore()
+    #expect(first.path.joinedSentence == second.path.joinedSentence)
+    #expect(first.score == second.score)
+  }
 }

@@ -74,6 +74,7 @@ extension Yukuaki {
       keys.removeAll()
       segments.removeAll()
       gramQueryCache.removeAll()
+      pathFinderPlanCache.removeAll()
       config.clear()
     }
 
@@ -162,6 +163,14 @@ extension Yukuaki {
       let finals = partials[keys.count] ?? []
       return Array(finals.sorted { $0.score > $1.score }.prefix(width))
     }
+
+    // MARK: Internal
+
+    /// 依節點讀音陣列快取的組句候選索引。
+    ///
+    /// 只取決於節點的元圖內容；同一份辭典下同一個讀音陣列的候選索引不會變，
+    /// 故可跨多次組句重用。`clear()` 時隨 `gramQueryCache` 一併清空。
+    internal var pathFinderPlanCache = [Yukuaki.PathFinder.QueryKey: Yukuaki.PathFinder.NodePlan]()
 
     // MARK: Private
 

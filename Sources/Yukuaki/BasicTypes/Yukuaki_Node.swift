@@ -255,6 +255,14 @@ extension Yukuaki {
     /// 上述保險補入之單元圖所用的分值。
     static let fallbackUnigramProbability: Double = -114.514
 
+    /// 以 gram 在陣列內的位置直接採用之。
+    ///
+    /// 組句器推導時本來就握有該位置（候選索引只存位置），無須再逐筆比對整個元圖陣列。
+    internal mutating func adopt(gramIndex: Int) {
+      guard grams.indices.contains(gramIndex) else { return }
+      currentGramIndex = gramIndex
+    }
+
     // MARK: Private
 
     /// 節點必有單元圖：若給定的元圖陣列連一條單元圖都沒有，就在最前面補一條

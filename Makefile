@@ -43,6 +43,8 @@ endif
 
 # MARK: - General
 
+lintFormat: lint format
+
 format:
 	@swiftformat --swiftversion 5.5 --indent 2 ./
 

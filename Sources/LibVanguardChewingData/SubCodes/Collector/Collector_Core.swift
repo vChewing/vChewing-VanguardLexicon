@@ -175,7 +175,21 @@ extension VCDataBuilder.Collector {
       grams += tableKanjiCNS.values.flatMap { $0.map { $0 } }
     }
     guard sorted else { return grams }
-    return grams.sorted(by: VCDataBuilder.Unigram.sortForSerialization)
+    // 讀音鍵之遊走碼（`asEncryptedBopomofoKeyChain`）原先在比較器內逐次折算：
+    // 每次比較各算兩串，對六十萬筆即上千萬次字串組裝，
+    // 佔健檢「籌集資料」階段絕大部分時間。
+    // 改為先算定排序鍵（decorate-sort-undecorate）；比較語義與原比較器逐項相同。
+    return grams
+      .map { (encryptedKey: $0.key.asEncryptedBopomofoKeyChain, gram: $0) }
+      .sorted { lhs, rhs in
+        VCDataBuilder.Unigram.sortForSerialization(
+          lhs.gram,
+          rhs.gram,
+          lhsEncryptedKey: lhs.encryptedKey,
+          rhsEncryptedKey: rhs.encryptedKey
+        )
+      }
+      .map(\.gram)
   }
 
   public func propagateWeights() async {

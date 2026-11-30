@@ -44,7 +44,7 @@ extension VCDataBuilder.VanguardTextMapDataBuilder {
       Task { [self] in
         do {
           // 生成 Typing TextMap。
-          let typingData = try assembleTextMapFromTrie(trie4Typing)
+          let typingData = try Self.assembleTextMap(from: trie4Typing)
           guard let typingBytes = typingData.data(using: .utf8) else {
             throw VCDataBuilder.Exception
               .errMsg("Data encoding failed on assembling VanguardTextMap (Typing).")
@@ -128,8 +128,12 @@ extension VCDataBuilder.VanguardTextMapDataBuilder {
   ///   - 型別 D：`!value\ttypeID\tprobability\tcontextCell[…]`，聚合同值同語系的 2～16 筆前文條目。
   ///   `contextCell` 為 escaped-pipe 編碼的前驗詞鏈（由舊至新），v2.0 最多兩層。
   /// - KEY_LINE_MAP 區段：每行為一個讀音索引，格式為 `讀音\t起始行號\t筆數`。
-  private func assembleTextMapFromTrie(
-    _ trie: VanguardTrie.Trie
+  /// 以指定的 Trie 組裝 TextMap 字串（不讀取、也不改動產製器自身的 Trie）。
+  ///
+  /// 產製器之 `getIteratorForLexiconAssemblyTask()` 與測試皆走此入口：
+  /// 測試得自建一棵只含待測條目的 Trie，而不必另行建置整套 Collector。
+  nonisolated static func assembleTextMap(
+    from trie: VanguardTrie.Trie
   )
     throws -> String {
     // 收集所有有 entries 的節點，按 readingKey 排序。
@@ -157,7 +161,7 @@ extension VCDataBuilder.VanguardTextMapDataBuilder {
 
     for node in nodesWithEntries {
       let startLine = valueLines.count
-      try assembleTypingEntries(from: node, into: &valueLines, defaultProbs: defaultProbs)
+      try Self.assembleTypingEntries(from: node, into: &valueLines, defaultProbs: defaultProbs)
       let count = valueLines.count - startLine
       if count > 0 {
         keyMapLines.append("\(node.readingKey.asDecryptedBopomofoKeyChain)\t\(startLine)\t\(count)")
@@ -194,7 +198,7 @@ extension VCDataBuilder.VanguardTextMapDataBuilder {
   ///
   /// CHS/CHT 無前文條目按機率組成 B；其他型別的預設機率條目組成 A。
   /// 其餘條目依原順序輸出 C，同值同型別的多筆前文條目則組成 D。
-  private func assembleTypingEntries(
+  private static func assembleTypingEntries(
     from node: VanguardTrie.Trie.TNode,
     into lines: inout [String],
     defaultProbs: [Int32: Double]

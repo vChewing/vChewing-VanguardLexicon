@@ -173,12 +173,19 @@ extension VCDataBuilder {
 
     // MARK: Internal
 
-    static func sortForSerialization(_ lhs: VCDataBuilder.Unigram, _ rhs: VCDataBuilder.Unigram)
+    /// 序列化用之排序判準。
+    ///
+    /// 讀音鍵之折算由呼叫端先行算定後傳入——比較器本身不再重算，
+    /// 以免對數十萬筆資料做上千萬次字串組裝（`Collector.getAllUnigrams` 之熱點）。
+    static func sortForSerialization(
+      _ lhs: VCDataBuilder.Unigram,
+      _ rhs: VCDataBuilder.Unigram,
+      lhsEncryptedKey: String,
+      rhsEncryptedKey: String
+    )
       -> Bool {
-      let lhsKey = lhs.key.asEncryptedBopomofoKeyChain
-      let rhsKey = rhs.key.asEncryptedBopomofoKeyChain
-      if lhsKey != rhsKey {
-        return lhsKey < rhsKey
+      if lhsEncryptedKey != rhsEncryptedKey {
+        return lhsEncryptedKey < rhsEncryptedKey
       }
       if lhs.score != rhs.score {
         return lhs.score > rhs.score

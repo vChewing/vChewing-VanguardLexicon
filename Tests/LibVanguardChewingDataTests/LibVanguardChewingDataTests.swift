@@ -5,17 +5,15 @@
 import Foundation
 @testable import LibVanguardChewingData
 import Testing
+import VanguardTrieKit
 
 @Test
 func testCollectorInitialization() async throws {
-  let actorTested = try VCDataBuilder.Collector(isCHS: nil, cns: true)
-  NSLog("Collector booting complete with all files collected.")
+  // 與 `VanguardTextMapDataBuilder` 共用同一份 Collector（已建置、已折算權重）：
+  // 不再各自重跑一次產製鏈。
+  let actorTested = try await SharedTextMapFixture.shared.collector()
   let norm = await actorTested.norm
   NSLog("Star propagating weights using norm: \(norm)")
-  let startDate = Date.now
-  await actorTested.propagateWeights()
-  let secondsDelta = Date.now.timeIntervalSince1970 - startDate.timeIntervalSince1970
-  NSLog("Weight propagation complete. Time costed as seconds: \(secondsDelta)")
   print(await actorTested.unigramsCHS.values.map(\.values.count).reduce(0, +))
   print(await actorTested.unigramsCHT.values.map(\.values.count).reduce(0, +))
   print(await actorTested.reverseLookupTable.count)
@@ -54,51 +52,36 @@ func testCollectorSanityCheckCHT() async throws {
 
 @Test
 func testTrie() async throws {
-  let builder = try await VCDataBuilder.VanguardTextMapDataBuilder(isCHS: nil)
-  let matchedA4 = builder?.mutexTrie4Typing.value.nodes.values.first {
-    $0.readingKey == "a4"
-  }
-  #expect(matchedA4 != nil)
-  let matched = builder?.mutexTrie4Typing.value.nodes.values.first {
-    $0.readingKey == "diE2"
-  }
-  #expect(matched != nil)
+  let matchedA4 = try await SharedTextMapFixture.shared.hasNode(readingKey: "a4")
+  #expect(matchedA4)
+  let matched = try await SharedTextMapFixture.shared.hasNode(readingKey: "diE2")
+  #expect(matched)
 }
 
 @Test
 func testTextMapBuilderEmitsVendorAndCommitHashMeta() async throws {
-  let builder = try #require(await VCDataBuilder.VanguardTextMapDataBuilder(isCHS: nil))
-  let trie = builder.mutexTrie4Typing.value
-
   for (key, placeholder) in [
     ("_VENDOR", "_VENDOR_PLACEHOLDER"),
     ("_COMMIT_HASH", "_COMMIT_HASH_PLACEHOLDER"),
   ] {
-    let node = try #require(trie.nodes.values.first { $0.readingKey == key })
-    #expect(node.entries.count == 1)
-    let entry = try #require(node.entries.first)
+    let entries = try await SharedTextMapFixture.shared.entries(readingKey: key)
+    #expect(entries.count == 1)
+    let entry = try #require(entries.first)
     #expect(entry.typeID == .meta)
     #expect(entry.value == placeholder)
     #expect(entry.probability == 0)
   }
 
-  let iterator = try await builder.getIteratorForLexiconAssemblyTask()
-  var data = Data()
-  for try await chunk in iterator { data.append(chunk.data) }
-  let textMap = try #require(String(data: data, encoding: .utf8))
+  // 與其他用例共用同一次 TextMap 組裝。
+  let artifacts = try await SharedTextMapFixture.shared.artifacts()
+  let textMap = try #require(artifacts.first?.textMap)
   #expect(textMap.contains("_VENDOR_PLACEHOLDER\t0\t2\n"))
   #expect(textMap.contains("_COMMIT_HASH_PLACEHOLDER\t0\t2\n"))
 }
 
 @Test
 func testTextMapBuilderEmitsTypingFileOnly() async throws {
-  let builder = try #require(await VCDataBuilder.VanguardTextMapDataBuilder(isCHS: nil))
-  let iterator = try await builder.getIteratorForLexiconAssemblyTask()
-
-  var fileNames = [String]()
-  for try await chunk in iterator {
-    fileNames.append(chunk.fileName)
-  }
+  let fileNames = try await SharedTextMapFixture.shared.artifacts().map(\.fileName)
 
   #expect(fileNames == ["VanguardFactoryDict4Typing.txtMap"])
 }
@@ -232,10 +215,10 @@ struct NgramRecordsTests {
 
   @Test("n-gram 條目會進到組句用的 Trie")
   func ngramsReachTypingTrie() async throws {
-    let builder = try #require(await VCDataBuilder.VanguardTextMapDataBuilder(isCHS: nil))
-    let nodes = builder.mutexTrie4Typing.value.nodes.values
-    #expect(nodes.contains { $0.entries.contains { $0.context == ["顆"] } })
-    #expect(nodes.contains { $0.entries.contains { $0.context == ["再"] } })
+    let hasKe = try await SharedTextMapFixture.shared.containsEntry(context: ["顆"])
+    #expect(hasKe)
+    let hasZai = try await SharedTextMapFixture.shared.containsEntry(context: ["再"])
+    #expect(hasZai)
   }
 
   @Test("詞類模板：詞值欄與前驗詞鏈欄都會展開成逐條成員")
@@ -328,15 +311,12 @@ struct VanguardTextMapBuilderContextualTests {
   // MARK: Internal
 
   @Test("同值同語系才組 D、17 筆拆成 15＋2；NERF 之兩軌同分落同一 `@` 行")
-  func buildsGroupedContextualLines() async throws {
-    let builder = try #require(await VCDataBuilder.VanguardTextMapDataBuilder(isCHS: nil))
-    let trie = builder.mutexTrie4Typing.value
+  func buildsGroupedContextualLines() throws {
+    // 本用例會改動 Trie：自建一棵只含待測條目者，不動共享產製器之 Trie。
+    let trie = VanguardTrie.Trie(separator: "-")
 
-    func render() async throws -> String {
-      let iterator = try await builder.getIteratorForLexiconAssemblyTask()
-      var data = Data()
-      for try await chunk in iterator { data.append(chunk.data) }
-      return try #require(String(data: data, encoding: .utf8))
+    func render() throws -> String {
+      try VCDataBuilder.VanguardTextMapDataBuilder.assembleTextMap(from: trie)
     }
 
     trie.clearAllContents()
@@ -369,7 +349,7 @@ struct VanguardTextMapBuilderContextualTests {
       readingsEncrypted: ["ㄗㄞˋ"]
     )
 
-    let textMap = try await render()
+    let textMap = try render()
     #expect(textMap.contains("ENTRY_COUNT\t5\n"))
     #expect(textMap.contains("KEY_COUNT\t2\n"))
     #expect(valueLines(from: textMap).count == 5)
@@ -393,7 +373,7 @@ struct VanguardTextMapBuilderContextualTests {
         readingsEncrypted: ["ㄗㄞˋ"]
       )
     }
-    let chunked = try await render()
+    let chunked = try render()
     let lines = valueLines(from: chunked)
     #expect(lines.map { ($0.components(separatedBy: "\t").count - 2) / 2 } == [15, 2])
     #expect(chunked.contains("ENTRY_COUNT\t2\n"))
@@ -412,7 +392,7 @@ struct VanguardTextMapBuilderContextualTests {
         readingsEncrypted: ["ㄧˇ-ㄌㄧˇ"]
       )
     }
-    #expect(valueLines(from: try await render()) == ["@-114.514\t迤逦\t迤邐"])
+    #expect(valueLines(from: try render()) == ["@-114.514\t迤逦\t迤邐"])
   }
 
   // MARK: Private

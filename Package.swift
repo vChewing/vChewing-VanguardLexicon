@@ -89,7 +89,7 @@ let package = Package(
       return targets + [
         .testTarget(
           name: "LibVanguardChewingDataTests",
-          dependencies: ["LibVanguardChewingData"]
+          dependencies: ["LibVanguardChewingData", "VanguardTrieKit"]
         ),
         .testTarget(
           name: "YukuakiTests",

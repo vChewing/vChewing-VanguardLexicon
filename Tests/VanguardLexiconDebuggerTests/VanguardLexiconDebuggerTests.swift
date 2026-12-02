@@ -10,13 +10,17 @@ import Yukuaki
 // MARK: - Fixture
 
 private enum Fixture {
+  /// 測資一律照產品端真能讀進來的格式書寫：首行 `#PRAGMA:VANGUARD_HOMA_LEXICON_HEADER`、
+  /// 次行 `VERSION\t2.0`、其餘標頭欄位以 TAB 分隔、且必須標 `TYPE\tTYPING`。
+  /// 手寫測資若從寬，就會養出「驗證器讀得進來、產品讀不進來」的假合格。
   static let simple = """
-  VERSION 2.0
-  TYPE TYPING
-  READING_SEPARATOR -
-  ENTRY_COUNT 3
-  KEY_COUNT 2
-  DEFAULT_PROB_9 -13
+  #PRAGMA:VANGUARD_HOMA_LEXICON_HEADER
+  VERSION\t2.0
+  TYPE\tTYPING
+  READING_SEPARATOR\t-
+  ENTRY_COUNT\t3
+  KEY_COUNT\t2
+  DEFAULT_PROB_9\t-13
   #PRAGMA:VANGUARD_HOMA_LEXICON_VALUES
   @-3\t八|巴\t八|巴
   @-4.5\t八\t八
@@ -27,11 +31,12 @@ private enum Fixture {
   """
 
   static let escaped = """
-  VERSION 2.0
-  TYPE TYPING
-  READING_SEPARATOR -
-  KEY_COUNT 2
-  DEFAULT_PROB_9 -13
+  #PRAGMA:VANGUARD_HOMA_LEXICON_HEADER
+  VERSION\t2.0
+  TYPE\tTYPING
+  READING_SEPARATOR\t-
+  KEY_COUNT\t2
+  DEFAULT_PROB_9\t-13
   #PRAGMA:VANGUARD_HOMA_LEXICON_VALUES
   >9\t中\\s文|空
   >9\t甲\\|乙
@@ -41,11 +46,12 @@ private enum Fixture {
   """
 
   static let contextual = """
-  VERSION 2.0
-  TYPE TYPING
-  READING_SEPARATOR -
-  KEY_COUNT 1
-  DEFAULT_PROB_9 -13
+  #PRAGMA:VANGUARD_HOMA_LEXICON_HEADER
+  VERSION\t2.0
+  TYPE\tTYPING
+  READING_SEPARATOR\t-
+  KEY_COUNT\t1
+  DEFAULT_PROB_9\t-13
   #PRAGMA:VANGUARD_HOMA_LEXICON_VALUES
   @-3\t到\t到
   到\t-2.5\t6\t我
@@ -55,35 +61,68 @@ private enum Fixture {
 
   /// trigram 測試用：型別 C 的第 4 欄是 escaped-pipe 編碼的前驗詞鏈（由舊至新）。
   static let trigram = """
-  VERSION 2.0
-  TYPE TYPING
-  READING_SEPARATOR -
-  KEY_COUNT 1
-  DEFAULT_PROB_9 -13
+  #PRAGMA:VANGUARD_HOMA_LEXICON_HEADER
+  VERSION\t2.0
+  TYPE\tTYPING
+  READING_SEPARATOR\t-
+  KEY_COUNT\t1
+  DEFAULT_PROB_9\t-13
   #PRAGMA:VANGUARD_HOMA_LEXICON_VALUES
-  @-3	到	到
-  到	-2.5	6	我
-  到	-2.2	6	我|你
+  @-3\t到\t到
+  到\t-2.5\t6\t我
+  到\t-2.2\t6\t我|你
   #PRAGMA:VANGUARD_HOMA_LEXICON_KEY_LINE_MAP
-  ㄉㄠˋ	0	3
+  ㄉㄠˋ\t0\t3
   """
 
-  /// 語系軌測試用：`@` 行分屬兩格、`>5`／`>6` 分屬兩語系。
-  static let localized = """
-  VERSION 2.0
-  TYPE TYPING
-  READING_SEPARATOR -
-  KEY_COUNT 2
-  DEFAULT_PROB_9 -13
+  /// 語系軌與候選池測試用：繁簡兩格分屬 CHS／CHT，另備非語系軌（nonKanji）與 CNS 各一列。
+  ///
+  /// `干` 只在簡體格、`幹` 只在繁體格、`〇` 是非語系軌（兩軌皆收）、`㐀` 是 CNS 補充
+  /// （只有 CNS 模式才併入）、`干戈` 只在簡體格（用於驗「凡補 cht 必補 chs」）。
+  static let laned = """
+  #PRAGMA:VANGUARD_HOMA_LEXICON_HEADER
+  VERSION\t2.0
+  TYPE\tTYPING
+  READING_SEPARATOR\t-
+  KEY_COUNT\t2
+  DEFAULT_PROB_7\t-11
+  DEFAULT_PROB_8\t-9.9
   #PRAGMA:VANGUARD_HOMA_LEXICON_VALUES
   _NORM\t374388831.9686408\t2
   @-5.175\t干\t
   @-5.206\t\t幹
-  >9\t干|幹
+  >8\t〇
+  >7\t㐀
   @-4\t干戈\t
   #PRAGMA:VANGUARD_HOMA_LEXICON_KEY_LINE_MAP
-  ㄍㄢˋ\t0\t4
-  ㄍㄢˋ-ㄍㄜ\t4\t1
+  ㄍㄢˋ\t0\t5
+  ㄍㄢˋ-ㄍㄜ\t5\t1
+  """
+
+  /// 繁簡對位詞條共用同一 `@` 行、同分之情境（真詞庫的「事關重大／事关重大」即此形）。
+  ///
+  /// 產品之 typing 查詢只取本軌那一格，故繁中軌必須拿到繁體那一條——這也是驗證器不得
+  /// 把兩軌並列的迴歸案例。
+  static let mirrored = """
+  #PRAGMA:VANGUARD_HOMA_LEXICON_HEADER
+  VERSION\t2.0
+  TYPE\tTYPING
+  READING_SEPARATOR\t-
+  KEY_COUNT\t5
+  DEFAULT_PROB_8\t-13
+  #PRAGMA:VANGUARD_HOMA_LEXICON_VALUES
+  @-3\t是\t是
+  @-3\t关\t關
+  @-3\t重\t重
+  @-3\t大\t大
+  @-9.031\t事关重大\t事關重大
+  _NORM\t374349926.64665097\t2
+  #PRAGMA:VANGUARD_HOMA_LEXICON_KEY_LINE_MAP
+  ㄕˋ\t0\t1
+  ㄍㄨㄢ\t1\t1
+  ㄓㄨㄥˋ\t2\t1
+  ㄉㄚˋ\t3\t1
+  ㄕˋ-ㄍㄨㄢ-ㄓㄨㄥˋ-ㄉㄚˋ\t4\t1
   """
 
   /// `#NERFED` 之跨軌測試用：同一 `@` 行、兩側詞條共用該行機率（-114.514）。
@@ -91,10 +130,11 @@ private enum Fixture {
   /// 另備兩個單音節之 nerf 詞條，使「唯一結果仍可出詞」得以在組句層驗證
   /// （兩字之組句路徑 -114.514 勝過逐字之 -229.028）。
   static let nerfed = """
-  VERSION 2.0
-  TYPE TYPING
-  READING_SEPARATOR -
-  KEY_COUNT 3
+  #PRAGMA:VANGUARD_HOMA_LEXICON_HEADER
+  VERSION\t2.0
+  TYPE\tTYPING
+  READING_SEPARATOR\t-
+  KEY_COUNT\t3
   #PRAGMA:VANGUARD_HOMA_LEXICON_VALUES
   _NORM\t374388831.9686408\t2
   @-114.514\t迤逦\t迆邐|迤邐
@@ -251,27 +291,6 @@ struct VanguardTextMapReaderTests {
     #expect(reader.grams(forKeys: ["ㄅㄛ"]).isEmpty)
   }
 
-  @Test("語系取捨：兩軌詞條都收，本軌排前")
-  func localePreference() throws {
-    let fixture = """
-    VERSION\t2.0
-    READING_SEPARATOR\t-
-    #PRAGMA:VANGUARD_HOMA_LEXICON_VALUES
-    @-3\t电|脑\t電|腦
-    #PRAGMA:VANGUARD_HOMA_LEXICON_KEY_LINE_MAP
-    ㄉㄧㄢˋ\t0\t1
-    """
-    let url = try Fixture.write(fixture, name: "locale")
-    defer { try? FileManager.default.removeItem(at: url) }
-    // 缺 `_NORM` 時無從計零頻次權重，外軌詞條沿用行機率，故只能驗「都在、本軌在前」。
-    let cht = try VanguardTextMapReader(url: url)
-    #expect(cht.grams(forKeys: ["ㄉㄧㄢˋ"]).map(\.current) == ["電", "腦", "电", "脑"])
-    let chs = try VanguardTextMapReader(url: url, locale: .chs)
-    #expect(chs.grams(forKeys: ["ㄉㄧㄢˋ"]).map(\.current) == ["电", "脑", "電", "腦"])
-    let both = try VanguardTextMapReader(url: url, locale: .both)
-    #expect(both.grams(forKeys: ["ㄉㄧㄢˋ"]).count == 4)
-  }
-
   @Test("跳脫字元會被還原")
   func decodesEscapes() throws {
     let url = try Fixture.write(Fixture.escaped, name: "escaped")
@@ -291,6 +310,7 @@ struct VanguardTextMapReaderTests {
     // 逐 Character 迭代會把「s」與組合符併成單一字群，令合法跳脫被誤判為未知跳脫。
     let combining = "\u{0352}"
     let fixture = """
+    #PRAGMA:VANGUARD_HOMA_LEXICON_HEADER
     VERSION\t2.0
     TYPE\tTYPING
     READING_SEPARATOR\t-
@@ -312,6 +332,7 @@ struct VanguardTextMapReaderTests {
   func decodesZWJEmoji() throws {
     let emoji = "🙅‍♀️"
     let fixture = """
+    #PRAGMA:VANGUARD_HOMA_LEXICON_HEADER
     VERSION\t2.0
     TYPE\tTYPING
     READING_SEPARATOR\t-
@@ -336,11 +357,12 @@ struct VanguardTextMapReaderTests {
   @Test("型別 C 裸詞值可使用三種行首標記")
   func decodesReservedMarkersInBareValues() throws {
     let fixture = """
-    VERSION 2.0
-    TYPE TYPING
-    READING_SEPARATOR -
-    ENTRY_COUNT 3
-    KEY_COUNT 1
+    #PRAGMA:VANGUARD_HOMA_LEXICON_HEADER
+    VERSION\t2.0
+    TYPE\tTYPING
+    READING_SEPARATOR\t-
+    ENTRY_COUNT\t3
+    KEY_COUNT\t1
     #PRAGMA:VANGUARD_HOMA_LEXICON_VALUES
     !詞\t-1\t6\t甲
     @詞\t-2\t6\t乙
@@ -388,10 +410,11 @@ struct VanguardTextMapReaderTests {
   @Test("前文詞條會改變組句：在／再 由前文「要」決定")
   func bigramFlipsAssembly() throws {
     let fixture = """
-    VERSION 2.0
-    TYPE TYPING
-    READING_SEPARATOR -
-    KEY_COUNT 3
+    #PRAGMA:VANGUARD_HOMA_LEXICON_HEADER
+    VERSION\t2.0
+    TYPE\tTYPING
+    READING_SEPARATOR\t-
+    KEY_COUNT\t3
     #PRAGMA:VANGUARD_HOMA_LEXICON_VALUES
     @-5.128\t不\t不
     @-5.048\t要\t要
@@ -420,10 +443,11 @@ struct VanguardTextMapReaderTests {
   @Test("移除前文詞條後，同一條讀音鏈改選「在」")
   func withoutContextTheUnigramWins() throws {
     let fixture = """
-    VERSION 2.0
-    TYPE TYPING
-    READING_SEPARATOR -
-    KEY_COUNT 3
+    #PRAGMA:VANGUARD_HOMA_LEXICON_HEADER
+    VERSION\t2.0
+    TYPE\tTYPING
+    READING_SEPARATOR\t-
+    KEY_COUNT\t3
     #PRAGMA:VANGUARD_HOMA_LEXICON_VALUES
     @-5.128\t不\t不
     @-5.048\t要\t要
@@ -446,6 +470,42 @@ struct VanguardTextMapReaderTests {
     #expect(outcome.path.joinedSentence == "不要在")
   }
 
+  @Test("標頭格式從嚴：缺 HEADER 標記、空白分隔或未標 TYPE 一律拒收")
+  func rejectsNonProductHeader() throws {
+    let cases = [
+      // 缺 HEADER 標記（VERSION 跑到第一行）。
+      """
+      VERSION\t2.0
+      TYPE\tTYPING
+      #PRAGMA:VANGUARD_HOMA_LEXICON_VALUES
+      #PRAGMA:VANGUARD_HOMA_LEXICON_KEY_LINE_MAP
+      """,
+      // 空白分隔：產品的 `parseTextMap` 只認 TAB。
+      """
+      #PRAGMA:VANGUARD_HOMA_LEXICON_HEADER
+      VERSION 2.0
+      TYPE\tTYPING
+      #PRAGMA:VANGUARD_HOMA_LEXICON_VALUES
+      #PRAGMA:VANGUARD_HOMA_LEXICON_KEY_LINE_MAP
+      """,
+      // 缺 TYPE 行。
+      """
+      #PRAGMA:VANGUARD_HOMA_LEXICON_HEADER
+      VERSION\t2.0
+      READING_SEPARATOR\t-
+      #PRAGMA:VANGUARD_HOMA_LEXICON_VALUES
+      #PRAGMA:VANGUARD_HOMA_LEXICON_KEY_LINE_MAP
+      """,
+    ]
+    for (index, contents) in cases.enumerated() {
+      let url = try Fixture.write(contents, name: "header-\(index)")
+      defer { try? FileManager.default.removeItem(at: url) }
+      #expect(throws: DebuggerError.self) {
+        try VanguardTextMapReader(url: url)
+      }
+    }
+  }
+
   @Test("缺少區段標記時拋錯")
   func malformedFileThrows() throws {
     let url = try Fixture.write("VERSION 1.1\nKEY_COUNT 0\n", name: "malformed")
@@ -459,10 +519,11 @@ struct VanguardTextMapReaderTests {
   func typeDMatchesCAndAssembly() throws {
     func fixture(_ lines: String, zaiCount: Int) -> String {
       """
-      VERSION 2.0
-      TYPE TYPING
-      READING_SEPARATOR -
-      KEY_COUNT 3
+      #PRAGMA:VANGUARD_HOMA_LEXICON_HEADER
+      VERSION\t2.0
+      TYPE\tTYPING
+      READING_SEPARATOR\t-
+      KEY_COUNT\t3
       #PRAGMA:VANGUARD_HOMA_LEXICON_VALUES
       @-5.128\t不\t不
       @-5.048\t要\t要
@@ -515,11 +576,11 @@ struct VanguardTextMapReaderTests {
   @Test("缺版本、非 2.0 與畸形 VALUES 都在載入時拋錯")
   func strictValidationRejectsMalformedFiles() throws {
     func textMap(version: String?, valueLine: String) -> String {
-      var lines = [String]()
+      var lines = ["#PRAGMA:VANGUARD_HOMA_LEXICON_HEADER"]
       if let version { lines.append(version) }
-      lines.append("TYPE TYPING")
-      lines.append("READING_SEPARATOR -")
-      lines.append("KEY_COUNT 0")
+      lines.append("TYPE\tTYPING")
+      lines.append("READING_SEPARATOR\t-")
+      lines.append("KEY_COUNT\t0")
       lines.append("#PRAGMA:VANGUARD_HOMA_LEXICON_VALUES")
       lines.append(valueLine)
       lines.append("#PRAGMA:VANGUARD_HOMA_LEXICON_KEY_LINE_MAP")
@@ -529,17 +590,17 @@ struct VanguardTextMapReaderTests {
     let d17 = "!再\t6\t" + (0 ..< 17).map { "-1\tP\($0)" }.joined(separator: "\t")
     let cases = [
       textMap(version: nil, valueLine: "再\t-1\t6"),
-      textMap(version: "VERSION 2.1", valueLine: "再\t-1\t6"),
-      textMap(version: "VERSION 2.0", valueLine: "!再\t6\t-1\t要\t-2"),
-      textMap(version: "VERSION 2.0", valueLine: d17),
-      textMap(version: "VERSION 2.0", valueLine: "再\t-1\t6\t甲|乙|丙"),
-      textMap(version: "VERSION 2.0", valueLine: "再\t-1\t6\t要\\q"),
-      textMap(version: "VERSION 2.0", valueLine: "再\tnan\t6\t要"),
-      textMap(version: "VERSION 2.0", valueLine: "再\t-1\t6\t要\textra"),
-      textMap(version: "VERSION 2.0", valueLine: "@-1\t甲\t乙\textra"),
-      textMap(version: "VERSION 2.0", valueLine: ">6\t甲\textra"),
-      textMap(version: "VERSION 2.0", valueLine: "再\t-1\t6\t"),
-      textMap(version: "VERSION 2.0", valueLine: "再\t-1\t6\t甲||乙"),
+      textMap(version: "VERSION\t2.1", valueLine: "再\t-1\t6"),
+      textMap(version: "VERSION\t2.0", valueLine: "!再\t6\t-1\t要\t-2"),
+      textMap(version: "VERSION\t2.0", valueLine: d17),
+      textMap(version: "VERSION\t2.0", valueLine: "再\t-1\t6\t甲|乙|丙"),
+      textMap(version: "VERSION\t2.0", valueLine: "再\t-1\t6\t要\\q"),
+      textMap(version: "VERSION\t2.0", valueLine: "再\tnan\t6\t要"),
+      textMap(version: "VERSION\t2.0", valueLine: "再\t-1\t6\t要\textra"),
+      textMap(version: "VERSION\t2.0", valueLine: "@-1\t甲\t乙\textra"),
+      textMap(version: "VERSION\t2.0", valueLine: ">6\t甲\textra"),
+      textMap(version: "VERSION\t2.0", valueLine: "再\t-1\t6\t"),
+      textMap(version: "VERSION\t2.0", valueLine: "再\t-1\t6\t甲||乙"),
     ]
     for (index, contents) in cases.enumerated() {
       let url = try Fixture.write(contents, name: "strict-\(index)")
@@ -595,12 +656,13 @@ struct DebuggerRunnerTests {
   // MARK: Private
 
   private static let competing = """
-  VERSION 2.0
-  TYPE TYPING
-  READING_SEPARATOR -
-  ENTRY_COUNT 3
-  KEY_COUNT 2
-  DEFAULT_PROB_9 -13
+  #PRAGMA:VANGUARD_HOMA_LEXICON_HEADER
+  VERSION\t2.0
+  TYPE\tTYPING
+  READING_SEPARATOR\t-
+  ENTRY_COUNT\t3
+  KEY_COUNT\t2
+  DEFAULT_PROB_9\t-13
   #PRAGMA:VANGUARD_HOMA_LEXICON_VALUES
   @-3.3\t電\t電
   @-3.4\t惦\t惦
@@ -621,54 +683,72 @@ struct DebuggerRunnerTests {
 
 // MARK: - VanguardTextMapReaderLocaleTests
 
-@Suite("詞庫：語系軌")
+@Suite("詞庫：語系軌與候選池")
 struct VanguardTextMapReaderLocaleTests {
   // MARK: Internal
 
-  @Test("繁體軌：另一軌的漢字仍可選，只是以零頻次權重落後")
-  func chtLaneKeepsSimplifiedWithPenalty() throws {
+  @Test("繁中軌只回本軌那一格；非語系軌照收")
+  func chtLaneReturnsOwnCellOnly() throws {
     let reader = try makeReader(.cht)
     let grams = reader.grams(forKeys: ["ㄍㄢˋ"])
-    #expect(Set(grams.map(\.current)) == ["幹", "干"])
-    let best = grams.max { $0.probability < $1.probability }
-    #expect(best?.current == "幹")
-    #expect(reader.crossLaneValueCount == 1)
-    // 單字零頻次權重＝log10(e^(-2/3) × 0.25 / norm)，與真詞庫的 -9.465 同式。
-    #expect(abs((grams.first { $0.current == "干" }?.probability ?? 0) + 9.465) < 0.01)
+    #expect(Set(grams.map(\.current)) == ["幹", "〇"])
   }
 
-  @Test("簡體軌：另一軌的漢字仍可選，只是以零頻次權重落後")
-  func chsLaneKeepsTraditionalWithPenalty() throws {
+  @Test("簡中軌只回本軌那一格；非語系軌照收")
+  func chsLaneReturnsOwnCellOnly() throws {
     let reader = try makeReader(.chs)
     let grams = reader.grams(forKeys: ["ㄍㄢˋ"])
-    #expect(Set(grams.map(\.current)) == ["幹", "干"])
-    let best = grams.max { $0.probability < $1.probability }
-    #expect(best?.current == "干")
-    #expect(reader.crossLaneValueCount == 1)
+    #expect(Set(grams.map(\.current)) == ["干", "〇"])
   }
 
-  @Test("只在對面語系軌出現的詞條，按字數計零頻次權重")
-  func crossLaneWordWeightUsesCharacterCount() throws {
-    let reader = try makeReader(.cht)
-    let grams = reader.grams(forKeys: ["ㄍㄢˋ-ㄍㄜ"])
-    #expect(grams.map(\.current) == ["干戈"])
-    // 兩字：log10(e^(-1/3) × 0.25 / norm) ≈ -9.321，比單字罰得輕。
-    let probability = try #require(grams.first?.probability)
-    #expect(abs(probability + 9.321) < 0.01)
-    #expect(reader.crossLaneValueCount == 1)
+  @Test("`.both` 才是兩格聯集（僅供全量檢視用途）")
+  func bothLaneReturnsUnion() throws {
+    let reader = try makeReader(.both)
+    #expect(Set(reader.grams(forKeys: ["ㄍㄢˋ"]).map(\.current)) == ["干", "幹", "〇"])
   }
 
-  @Test("`#NERFED` 之列：另一軌的同列詞條沿用該行機率，不得被零頻次權重抬升")
-  func nerfWeightIsInheritedByCrossLane() throws {
-    for locale in [VanguardTextMapReader.Locale.cht, .chs] {
-      let reader = try makeReader(locale, fixture: Fixture.nerfed, suffix: "nerfed")
-      let grams = reader.grams(forKeys: ["ㄧˇ-ㄌㄧˇ"])
-      #expect(Set(grams.map(\.current)) == ["迤逦", "迆邐", "迤邐"])
-      // 三條皆為懲戒權重；另一軌那一條若走零頻次式會是 -9.3201。
-      #expect(grams.allSatisfy { $0.probability == -114.514 })
-      // 繁軌之另一側是「迤逦」一條；簡軌之另一側是「迆邐」「迤邐」兩條。
-      #expect(reader.crossLaneValueCount == (locale == .cht ? 1 : 2))
+  @Test("CNS 屬補充供給，預設不併入候選池")
+  func cnsPoolIsOptIn() throws {
+    let plain = try makeReader(.cht)
+    #expect(!plain.grams(forKeys: ["ㄍㄢˋ"]).map(\.current).contains("㐀"))
+    let enhanced = try makeReader(.cht, isCNSEnabled: true)
+    #expect(enhanced.grams(forKeys: ["ㄍㄢˋ"]).map(\.current).contains("㐀"))
+  }
+
+  @Test("只在對面語系軌的詞條，本軌完全看不到（鏡像規則之根據）")
+  func crossLaneOnlyWordIsInvisible() throws {
+    #expect(try makeReader(.cht).grams(forKeys: ["ㄍㄢˋ-ㄍㄜ"]).isEmpty)
+    #expect(try makeReader(.chs).grams(forKeys: ["ㄍㄢˋ-ㄍㄜ"]).map(\.current) == ["干戈"])
+  }
+
+  @Test("繁簡對位且同分之詞條不會互搶：各軌拿到各自那一條")
+  func mirroredPairDoesNotCompete() throws {
+    for (locale, expected) in [
+      (VanguardTextMapReader.Locale.cht, "事關重大"),
+      (VanguardTextMapReader.Locale.chs, "事关重大"),
+    ] {
+      let reader = try makeReader(locale, fixture: Fixture.mirrored, suffix: "mirrored")
+      let keys = ["ㄕˋ", "ㄍㄨㄢ", "ㄓㄨㄥˋ", "ㄉㄚˋ"]
+      #expect(reader.grams(forKeys: keys).map(\.current) == [expected])
+      let assembler = Yukuaki.Assembler(
+        gramQuerier: { [reader] keys in reader.grams(forKeys: keys.representativeKeys) },
+        gramAvailabilityChecker: { [reader] keys in reader.hasGrams(forKeys: keys) },
+        config: Yukuaki.Config(maxSegLength: 10)
+      )
+      try assembler.insertKeys(keys.map { Yukuaki.PossibleKey.singleKey($0) })
+      #expect(assembler.assembleWithScore().path.joinedSentence == expected)
     }
+  }
+
+  @Test("`#NERFED` 之列的各軌詞條，權重即該行機率")
+  func nerfWeightByOwnLane() throws {
+    let chtGrams = try makeReader(.cht, fixture: Fixture.nerfed, suffix: "nerfed")
+      .grams(forKeys: ["ㄧˇ-ㄌㄧˇ"])
+    #expect(chtGrams.map(\.current) == ["迆邐", "迤邐"])
+    let chsGrams = try makeReader(.chs, fixture: Fixture.nerfed, suffix: "nerfed")
+      .grams(forKeys: ["ㄧˇ-ㄌㄧˇ"])
+    #expect(chsGrams.map(\.current) == ["迤逦"])
+    #expect((chtGrams + chsGrams).allSatisfy { $0.probability == -114.514 })
   }
 
   @Test("`#NERFED` 之鍵仍可組出一條：唯一結果不受影響")
@@ -681,21 +761,41 @@ struct VanguardTextMapReaderLocaleTests {
     )
     try assembler.insertKeys(["ㄧˇ", "ㄌㄧˇ"].map { Yukuaki.PossibleKey.singleKey($0) })
     let outcome = assembler.assembleWithScore()
-    #expect(["迤逦", "迆邐", "迤邐"].contains(outcome.path.joinedSentence))
+    #expect(outcome.path.joinedSentence == "迆邐")
     #expect(outcome.score == -114.514)
+  }
+
+  @Test("正值機率一律翻負：與 makeFactoryUnigrams 同式")
+  func positiveProbabilityIsNegated() throws {
+    let fixture = """
+    #PRAGMA:VANGUARD_HOMA_LEXICON_HEADER
+    VERSION\t2.0
+    TYPE\tTYPING
+    READING_SEPARATOR\t-
+    KEY_COUNT\t1
+    #PRAGMA:VANGUARD_HOMA_LEXICON_VALUES
+    @4.5\t甲\t甲
+    #PRAGMA:VANGUARD_HOMA_LEXICON_KEY_LINE_MAP
+    ㄐㄧㄚ\t0\t1
+    """
+    let url = try Fixture.write(fixture, name: "positive-probability")
+    defer { try? FileManager.default.removeItem(at: url) }
+    let grams = try VanguardTextMapReader(url: url).grams(forKeys: ["ㄐㄧㄚ"])
+    #expect(grams.map(\.probability) == [-4.5])
   }
 
   // MARK: Private
 
   private func makeReader(
     _ locale: VanguardTextMapReader.Locale,
-    fixture: String = Fixture.localized,
+    fixture: String = Fixture.laned,
+    isCNSEnabled: Bool = false,
     suffix: String? = nil
   )
     throws -> VanguardTextMapReader {
-    let name = "locale-\(locale.rawValue)-\(suffix ?? "default")"
+    let name = "locale-\(locale.rawValue)-\(isCNSEnabled ? "cns" : "core")-\(suffix ?? "default")"
     let url = try Fixture.write(fixture, name: name)
-    return try VanguardTextMapReader(url: url, locale: locale)
+    return try VanguardTextMapReader(url: url, locale: locale, isCNSEnabled: isCNSEnabled)
   }
 }
 

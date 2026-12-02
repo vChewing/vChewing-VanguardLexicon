@@ -11,18 +11,45 @@ import Yukuaki
 ///
 /// VALUES 支援 A／B／C／D 四種行型別；C 為單筆詞條，D 為同值同型別的
 /// 2～16 筆前文詞條。兩者的 `contextCell` 都最多承載兩層前文。
+///
+/// - Important: 本類別的每一項取捨都以 libVanguard 之 `TrieKit.TrieIO` 與
+///   `LexiconAssembly.LXFacade` 為準：標頭格式、候選池組成、語系軌取捨、權重正負號
+///   一路對齊。驗證器一旦比產品寬鬆，就會把「產品其實讀不進來／組不出來」的詞庫判成
+///   合格，於是「驗證通過」失去意義。
+///
+///   明知而未對齊者只有兩處，兩者都不影響組句判定：
+///   1. **舊格式**：產品仍收 legacy 的四欄合併列與裸數字 grouped 列，本類別一律視為
+///      畸形並報錯——先鋒語料庫只產 v2.0 的四種行型別，寬收只會讓手改壞的檔案蒙混過關。
+///   2. **半形變體**：產品會為 `_punct` 之鍵補上半形變體詞條，本類別不做——那些鍵是
+///      標點與特殊符号，不參與本工具驗證的讀音鏈組句。
 final class VanguardTextMapReader {
   // MARK: Lifecycle
 
-  init(url: URL, locale: Locale = .cht) throws {
+  init(url: URL, locale: Locale = .cht, isCNSEnabled: Bool = false) throws {
     self.url = url
     self.locale = locale
+    self.isCNSEnabled = isCNSEnabled
     let text = try String(contentsOf: url, encoding: .utf8)
     var lines = text.components(separatedBy: "\n")
     while let last = lines.last, last.isEmpty { lines.removeLast() }
 
+    let headerPragma = "#PRAGMA:VANGUARD_HOMA_LEXICON_HEADER"
     let valuesPragma = "#PRAGMA:VANGUARD_HOMA_LEXICON_VALUES"
     let keyMapPragma = "#PRAGMA:VANGUARD_HOMA_LEXICON_KEY_LINE_MAP"
+    // libVanguard 之 `parseTextMap` 要求第一行是 HEADER 標記、次行是 `VERSION\t2.0`，
+    // 之後的標頭欄位一律 TAB 分隔。此處不從寬：以空白分隔的標頭在產品端根本讀不進來。
+    guard lines.first == headerPragma else {
+      throw DebuggerError.malformedTextMap("第一行必須是 `\(headerPragma)`。")
+    }
+    guard lines.count > 1 else {
+      throw DebuggerError.malformedTextMap("詞庫缺少 `VERSION\\t2.0` 行。")
+    }
+    let versionFields = lines[1].components(separatedBy: "\t")
+    guard versionFields.count == 2, versionFields[0] == "VERSION",
+          versionFields[1].trimmingCharacters(in: .whitespaces) == "2.0"
+    else {
+      throw DebuggerError.malformedTextMap("第二行必須是 `VERSION\\t2.0`。")
+    }
     guard let valuesIndex = lines.firstIndex(of: valuesPragma),
           let keyMapIndex = lines.firstIndex(of: keyMapPragma),
           keyMapIndex > valuesIndex
@@ -32,25 +59,26 @@ final class VanguardTextMapReader {
 
     var separator = "-"
     var defaultProbs = [Int: Double]()
-    var versionCell: String?
-    for line in lines[0 ..< valuesIndex] {
-      // 手寫 Debugger 測資的 HEADER 可用空白分隔；VALUES 仍嚴格使用 TAB。
-      let fields = line.split(whereSeparator: \.isWhitespace).map(String.init)
+    var isTyping = false
+    for line in lines[2 ..< valuesIndex] {
+      let fields = line.split(separator: "\t", maxSplits: 1).map(String.init)
       guard fields.count >= 2 else { continue }
       switch fields[0] {
-      case "VERSION":
-        versionCell = fields[1]
       case "READING_SEPARATOR":
-        separator = fields[1]
+        separator = fields[1].trimmingCharacters(in: .whitespaces)
+      case "TYPE":
+        isTyping = fields[1].trimmingCharacters(in: .whitespaces) == "TYPING"
       default:
         guard fields[0].hasPrefix("DEFAULT_PROB_") else { continue }
         guard let typeID = Int(fields[0].dropFirst("DEFAULT_PROB_".count)) else { continue }
-        guard let probability = Double(fields[1]) else { continue }
+        guard let probability = Double(fields[1].trimmingCharacters(in: .whitespaces)) else {
+          continue
+        }
         defaultProbs[typeID] = probability
       }
     }
-    guard versionCell == "2.0" else {
-      throw DebuggerError.malformedTextMap("詞庫必須明確標記 VERSION 2.0。")
+    guard isTyping else {
+      throw DebuggerError.malformedTextMap("本工具只處理標了 `TYPE\\tTYPING` 的詞庫。")
     }
     self.readingSeparator = separator.isEmpty ? "-" : separator
     self.defaultProbs = defaultProbs
@@ -59,7 +87,7 @@ final class VanguardTextMapReader {
 
     var table = [String: (start: Int, count: Int)]()
     for line in lines[(keyMapIndex + 1)...] {
-      let fields = line.split(whereSeparator: \.isWhitespace).map(String.init)
+      let fields = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
       guard fields.count >= 3 else { continue }
       guard let start = Int(fields[1]), let count = Int(fields[2]) else { continue }
       table[fields[0]] = (start, count)
@@ -86,18 +114,21 @@ final class VanguardTextMapReader {
 
   /// 詞條語系取捨。
   enum Locale: String {
-    /// 只取繁體（缺時退回簡體）。
+    /// 只取繁體軌那一格（等價於產品的 `entryType == .cht`）。
     case cht
-    /// 只取簡體（缺時退回繁體）。
+    /// 只取簡體軌那一格（等價於產品的 `entryType == .chs`）。
     case chs
-    /// 兩者都收。
+    /// 兩格都收（產品之 typing 查詢不做這種事；僅供全量檢視用途）。
     case both
   }
 
   let url: URL
   let locale: Locale
-  /// 因只存在於另一語系軌而改以零頻次權重計分的詞條數。
-  private(set) var crossLaneValueCount = 0
+  /// 是否一併收 CNS／GBEX 之補充詞條，對應產品之 `cnsEnabled` 偏好。
+  ///
+  /// 產品端之 `cns`（型別 7）與 `gbex`（型別 11）是獨立於原廠核心之外的補充供給，
+  /// 只在 CNS 模式開啟時才併入候選池。預設關閉。
+  let isCNSEnabled: Bool
   let readingSeparator: String
   let norm: Double?
   let hasContextualEntries: Bool
@@ -107,9 +138,11 @@ final class VanguardTextMapReader {
 
   /// 查詢某組讀音對應的全部詞條。
   ///
-  /// 兩個語系軌的詞條一律收下，語系只決定「計分時用哪一軌的權重」：本軌詞條照該行
-  /// 的機率計分，另一軌獨有的詞條改以零頻次權重計分（見 `crossLaneWeight`）。因此
-  /// 繁體模式仍打得出簡體字、簡體模式仍打得出繁體字，只是排序靠後。
+  /// - Important: **只回本軌的詞條**。產品的原廠核心查詢是
+  ///   `factoryUnigramsFor(entryType: isCHS ? .chs : .cht)`，再於 `makeFactoryUnigrams`
+  ///   逐條 `where entry.typeID == entryType` 過濾；另一軌那一格從不進入候選池。
+  ///   驗證器若把兩軌並列再排先後，就會造出產品裡根本不存在的「繁簡互搶」現象
+  ///   （零頻次之繁簡對位詞條同分時尤其明顯）。
   func grams(forKeys keys: [String]) -> [Yukuaki.Gram] {
     let cacheKey = keys.joined(separator: readingSeparator)
     if let cached = gramCache[cacheKey] { return cached }
@@ -143,13 +176,19 @@ final class VanguardTextMapReader {
 
   // MARK: Private
 
-  /// 詞條型別。與 `VanguardTrie.Trie.EntryType` 的原始值對應。
+  /// 詞條型別。與 `VanguardTrie.Trie.EntryType` 的原始值對應（`LX_TrieKitImpl.swift`）。
   private enum EntryType {
     static let langNeutral = 1
     static let meta = 2
     static let revLookup = 3
+    static let letterPunctuations = 4
     static let chs = 5
     static let cht = 6
+    static let cns = 7
+    static let nonKanji = 8
+    static let symbolPhrases = 9
+    static let zhuyinwen = 10
+    static let gbex = 11
   }
 
   private let valueLines: [String]
@@ -172,63 +211,44 @@ final class VanguardTextMapReader {
     return grams
   }
 
-  /// 詞條型別是否為可查詢的詞條：`meta`（`_NORM`／`_DATE`）與 `revLookup` 不是詞條。
+  /// 該型別是否落在「本次查詢的候選池」內。
   ///
-  /// 其餘型別一律收下、不分語系軌——含 `chs`（5）與 `cht`（6），因為兩軌的漢字在
-  /// 對方面前都仍可選，差別只在權重（見 `crossLaneWeight`）。
-  private func accepts(typeID: Int) -> Bool {
-    typeID != EntryType.meta && typeID != EntryType.revLookup
+  /// 依 libVanguard `LXFacade.unigramsFor` 的實際取用組合：
+  ///   * 原廠核心：`langNeutral`（1）、本軌之 `chs`（5）或 `cht`（6）、`nonKanji`（8）、
+  ///     `symbolPhrases`（9）、`zhuyinwen`（10）；
+  ///   * `letterPunctuations`（4）只在 `_` 開頭之鍵（標點、特殊符號）才會被查；
+  ///   * `cns`（7）與 `gbex`（11）走 `supplementalCNSAndGBEXUnigramsFor`，須 CNS 模式；
+  ///   * `meta`（2，`_NORM`／`_BUILD_TIMESTAMP` 等）與 `revLookup`（3）不是詞條。
+  private func accepts(typeID: Int, keys: [String]) -> Bool {
+    switch typeID {
+    case EntryType.meta, EntryType.revLookup:
+      return false
+    case EntryType.cns, EntryType.gbex:
+      return isCNSEnabled
+    case EntryType.letterPunctuations:
+      return keys.first?.hasPrefix("_") ?? false
+    default:
+      return true
+    }
+  }
+
+  /// 權重正負號正規化：與 libVanguard `makeFactoryUnigrams` 一致，正值一律翻成負值。
+  ///
+  /// 舊詞庫曾以絕對值承載權重；產品端在建立元圖時就把它翻負，驗證器不翻就會與產品
+  /// 反向排序。
+  private func score(of probability: Double) -> Double {
+    probability > 0 ? -probability : probability
   }
 
   /// 前文條目（C／D）只取本軌。
   ///
-  /// 單元圖跨軌並列的理由是「兩軌的漢字在對方面前都仍可選，差別只在權重」；但前文條目
-  /// 綁的是一組具體字串（詞值＋前文鏈），跨軌並列只會讓「不要再這樣」在繁體軌以簡體
-  /// 字形勝出——兩列的機率完全相同，取捨僅剩檔案順序。
+  /// 前文條目綁的是一組具體字串（詞值＋前文鏈），跨軌並列只會讓「不要再這樣」在繁體軌
+  /// 以簡體字形勝出——兩列的機率完全相同，取捨僅剩檔案順序。
   private func isOwnLane(typeID: Int, locale: Locale) -> Bool {
     switch (typeID, locale) {
     case (EntryType.chs, .cht), (EntryType.cht, .chs): false
     default: true
     }
-  }
-
-  /// 組織一行 `@` 的詞條：本軌照行機率計分，另一軌獨有的詞條改以零頻次權重計分。
-  private func grams(
-    own: [String],
-    other: [String],
-    probability: Double,
-    keys: [String]
-  )
-    -> [Yukuaki.Gram] {
-    var grams = own.map { Yukuaki.Gram(keyArray: keys, current: $0, probability: probability) }
-    var seen = Set(own)
-    for value in other where seen.insert(value).inserted {
-      crossLaneValueCount += 1
-      grams.append(
-        .init(
-          keyArray: keys,
-          current: value,
-          probability: crossLaneWeight(for: value, lineProbability: probability)
-        )
-      )
-    }
-    return grams
-  }
-
-  /// 「僅存在於另一語系軌」之詞條的權重。
-  ///
-  /// 語系軌是**權重偏好、不是過濾**：另一軌的詞條仍可選，只是改以該軌的零頻次權重計分
-  /// （`log10(e^(字數/3 − 1) × 0.25 / norm)`，與 txtMap 自身的 count-0 桶同式，故單字
-  /// 得 -9.465 之流、字數愈長罰得愈輕）。詞庫缺少 `_NORM` 時無從計分，直接沿用該行機率。
-  ///
-  /// **只准降級、不准升級**：同一個 `@` 行的兩格共用該行機率，故另一軌的詞條在該行的
-  /// 真實權重就是 `lineProbability`。被 `#NERFED` 之列（-114.514）若套上零頻次權重，
-  /// 反而會被抬成 -9.32 之流、令懲戒失效——故取兩者之較低者。一般列不受影響：其機率
-  /// 恆高於同長度之零頻次權重，`min` 取到的仍是零頻次權重。
-  private func crossLaneWeight(for value: String, lineProbability: Double) -> Double {
-    guard let norm, norm > 0 else { return lineProbability }
-    let zeroCountWeight = log10(exp(Double(value.count) / 3 - 1) * 0.25 / norm)
-    return min(zeroCountWeight, lineProbability)
   }
 
   private func validateAllValueLines() throws {
@@ -261,19 +281,23 @@ final class VanguardTextMapReader {
       throw DebuggerError.malformedTextMap("空 VALUES 行。")
     }
 
-    // `@` 後不是有限機率時，仍可能是以 `@` 起首的 C 裸詞值。
+    // 型別 B：`@機率\t簡體格\t繁體格`。
+    //
+    // - `@` 後不是有限機率時，仍可能是以 `@` 起首的 C 裸詞值（見下方型別 C 之分支）。
+    // - 產品的 typing 查詢只取本軌那一格（`entry.typeID == entryType`），故此處同理：
+    //   繁中軌拿到的是繁體格、簡中軌拿到的是簡體格，另一格連候選都不是。兩格同分互搶
+    //   在產品裡不可能發生，驗證器也不該讓它發生。
     if fields.count == 3, first.hasPrefix("@"),
        let probability = Double(first.dropFirst()), probability.isFinite {
       let chsValues = try decodeCell(fields[1], allowsEmptyCell: true)
       let chtValues = try decodeCell(fields[2], allowsEmptyCell: true)
-      switch locale {
-      case .cht:
-        return grams(own: chtValues, other: chsValues, probability: probability, keys: keys)
-      case .chs:
-        return grams(own: chsValues, other: chtValues, probability: probability, keys: keys)
-      case .both:
-        let values = chtValues + chsValues.filter { !chtValues.contains($0) }
-        return values.map { Yukuaki.Gram(keyArray: keys, current: $0, probability: probability) }
+      let values: [String] = switch locale {
+      case .cht: chtValues
+      case .chs: chsValues
+      case .both: chtValues + chsValues.filter { !chtValues.contains($0) }
+      }
+      return values.map {
+        Yukuaki.Gram(keyArray: keys, current: $0, probability: score(of: probability))
       }
     }
 
@@ -285,8 +309,10 @@ final class VanguardTextMapReader {
         throw DebuggerError.malformedTextMap("型別 A 必須引用有效 DEFAULT_PROB。")
       }
       let values = try decodeCell(fields[1])
-      guard accepts(typeID: typeID) else { return [] }
-      return values.map { Yukuaki.Gram(keyArray: keys, current: $0, probability: probability) }
+      guard accepts(typeID: typeID, keys: keys) else { return [] }
+      return values.map {
+        Yukuaki.Gram(keyArray: keys, current: $0, probability: score(of: probability))
+      }
     }
 
     if first.hasPrefix("!"), fields.count > 4 {
@@ -312,7 +338,8 @@ final class VanguardTextMapReader {
         }
         pairs.append((probability, context))
       }
-      guard accepts(typeID: typeID), isOwnLane(typeID: typeID, locale: locale) else { return [] }
+      guard accepts(typeID: typeID, keys: keys),
+            isOwnLane(typeID: typeID, locale: locale) else { return [] }
       return pairs.map { pair in
         makeGram(value: value, probability: pair.probability, context: pair.context, keys: keys)
       }
@@ -330,7 +357,8 @@ final class VanguardTextMapReader {
     guard context.count <= 2, fields.count == 3 || !context.isEmpty else {
       throw DebuggerError.malformedTextMap("型別 C 有前文欄時，須含一或兩個 token。")
     }
-    guard accepts(typeID: typeID), isOwnLane(typeID: typeID, locale: locale) else { return [] }
+    guard accepts(typeID: typeID, keys: keys),
+          isOwnLane(typeID: typeID, locale: locale) else { return [] }
     return [makeGram(value: value, probability: probability, context: context, keys: keys)]
   }
 
@@ -346,7 +374,7 @@ final class VanguardTextMapReader {
       current: value,
       previous: context.last,
       anterior: context.count == 2 ? context[0] : nil,
-      probability: probability
+      probability: score(of: probability)
     )
   }
 

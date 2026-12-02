@@ -59,6 +59,8 @@ struct DebuggerOptions {
           throw DebuggerError.usage("`--lang` 只接受 `zh-Hant` 或 `zh-Hans`。")
         }
         self.locale = parsed
+      case "--cns":
+        self.isCNSEnabled = true
       case "--separator":
         let raw = try nextValue()
         guard raw.count == 1, let character = raw.first else {
@@ -153,13 +155,16 @@ struct DebuggerOptions {
     --separator <字元>
         讀音鏈的分隔符（預設 `-`）。
     --lang <zh-Hant|zh-Hans>
-        詞條語系軌（預設 `zh-Hant`）。兩軌的詞條一律收下，語系只決定計分權重：
-        本軌照該行機率計分，另一軌獨有的詞條以零頻次權重
-        `log10(e^(字數/3 - 1) × 0.25 / norm)` 排在後面（故繁體模式仍打得出
-        簡體字、反之亦然）。`--json` 的 `crossLaneValueCount` 會計數。
+        詞條語系軌（預設 `zh-Hant`）。**只收本軌那一格**，與產品的
+        `factoryUnigramsFor(entryType: isCHS ? .chs : .cht)` 一致：繁中模式之下，
+        簡體軌獨有的詞條連候選都不是（那正是「凡補 cht 必補 chs」這條鏡像規則的由來）。
+    --cns
+        一併收 CNS／GBEX 之補充詞條（型別 7／11），對應產品之 CNS 模式。預設關閉：
+        產品沒開 CNS 模式時，這些詞條不進候選池。
     --dumpKey <讀音鏈>
         傾印某個讀音（可為多音節，以分隔符相連）在詞庫內的全部詞條，
-        然後結束。這是在兩個語系軌之間比較同一組讀音之權重的好用入口。
+        然後結束。查詢結果只含 `--lang` 那一軌的詞條（與產品的 typing 查詢一致），
+        故亦可用來確認某個讀音在該軌究竟有沒有詞條。
     --json, -j
         以 JSON 輸出（便於 LLM 或其他工具消費）。
     --verbose, -v
@@ -185,6 +190,7 @@ struct DebuggerOptions {
   var textMapPath: String?
   var dumpKey: String?
   var locale: VanguardTextMapReader.Locale = .cht
+  var isCNSEnabled = false
 
   var separator: Character?
   var topPathCount = 3
@@ -475,7 +481,7 @@ struct DebuggerRunner {
     struct Envelope: Codable {
       let textMap: String
       let lang: String
-      let crossLaneValueCount: Int
+      let cnsEnabled: Bool
       let norm: Double?
       let keyCount: Int
       let entryLineCount: Int
@@ -491,7 +497,7 @@ struct DebuggerRunner {
       Envelope(
         textMap: reader.url.path,
         lang: options.langTag,
-        crossLaneValueCount: reader.crossLaneValueCount,
+        cnsEnabled: reader.isCNSEnabled,
         norm: reader.norm,
         keyCount: reader.keyCount,
         entryLineCount: reader.entryLineCount,
@@ -539,11 +545,7 @@ struct DebuggerRunner {
     let separator = String(reader.readingSeparator)
     print(ReportPrinter.header("詞庫"))
     print("檔案：\(reader.url.path)")
-    var langLine = "語系：\(options.langTag)"
-    if reader.crossLaneValueCount > 0 {
-      langLine += "（另一語系軌另有 \(reader.crossLaneValueCount) 條詞條，以零頻次權重排在後面）"
-    }
-    print(langLine)
+    print("語系：\(options.langTag)（只收本軌詞條；CNS／GBEX：\(reader.isCNSEnabled ? "已併入" : "未併入")）")
     print("詞條行數：\(reader.entryLineCount)｜讀音數：\(reader.keyCount)")
     print("正規化基準：\(reader.norm.map { ReportPrinter.format($0, places: 3) } ?? "（未提供）")")
     print("前文詞條（bigram／trigram）：\(reader.hasContextualEntries ? "有" : "無（本資料集僅有 unigram）")")
@@ -659,7 +661,11 @@ do {
     exit(0)
   }
   let url = try TextMapLocator.locate(override: options.textMapPath)
-  let reader = try VanguardTextMapReader(url: url, locale: options.locale)
+  let reader = try VanguardTextMapReader(
+    url: url,
+    locale: options.locale,
+    isCNSEnabled: options.isCNSEnabled
+  )
   if let verifyPath = options.verifyPath {
     guard let corpusPath = options.corpusPath else {
       throw DebuggerError.usage("`--verify` 需要同時給 `--corpus`。")

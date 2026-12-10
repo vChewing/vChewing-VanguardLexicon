@@ -88,8 +88,14 @@ extension VCDataBuilder {
     /// 帶 `#NERFED` 旗標者**無權參與**此統計：其頻次只是「此詞不得勝出」之標記，
     /// 不是樣本證據，故與 `.custom`／`.misc` 同樣回傳 `nil`。**不得**只靠「頻次恰為 0、
     /// 乘出來剛好是 0」這個副作用來排除——頻次政策一旦調整，`_NORM` 就會靜默膨脹。
+    ///
+    /// 頻次 0 者（低頻墊底列）同樣一律不計：它們是「見於詞表、未見於語料」之佔位，
+    /// 不是樣本證據。（`weighten` 另給它們 0.25 之墊底分數——那是「能不能當候選」之事，
+    /// 與「語料規模有多大」無關。）本列在數值上與「乘出來剛好是 0」等價，差別是把約定
+    /// 寫死：bulk 匯入新詞時 count 一欄填 0，`_NORM` 不會跟著漂。
     public var normDelta: Double? {
       guard !isNerfed else { return nil }
+      guard count > 0 else { return nil }
       switch type {
       case .macv: break
       case .tabe: break

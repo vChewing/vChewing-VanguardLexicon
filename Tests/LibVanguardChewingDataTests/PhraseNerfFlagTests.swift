@@ -250,8 +250,11 @@ struct PhraseNerfFlagTests {
     let plain = gram(count: 1_000_000, isNerfed: false)
     let plainDelta = try #require(plain.normDelta)
     #expect(plainDelta > 0)
-    // 未帶旗標之零頻次者仍「參與」統計，只是量為 0——與 NERF 之「不參與」不同。
-    #expect(gram(count: 0, isNerfed: false).normDelta == 0)
+    // 未帶旗標之零頻次者亦「不參與」統計：它們是「見於詞表、未見於語料」之佔位，
+    // 不是樣本證據。這裡刻意不再用「參與、但量為 0」的寫法——那只成立於「count 0 剛好
+    // 乘出 0」，一旦頻次政策改成給零頻次者名義值（`weighten` 另給 0.25 之墊底分數），
+    // `_NORM` 就會靜默膨脹。回 nil 是把「不得計入」寫死，與 NERF 之差只在原因。
+    #expect(gram(count: 0, isNerfed: false).normDelta == nil)
 
     // 盤點之加總：nerfed 一筆不添任何量。
     let tally = [plain, nerfed].compactMap(\.normDelta).reduce(0, +)

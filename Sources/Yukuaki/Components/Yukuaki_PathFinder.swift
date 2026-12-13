@@ -163,6 +163,22 @@ extension Yukuaki {
       var contextTokens: Set<ContextToken> = []
     }
 
+    /// 候選路徑上的一格；與 Homa 的 `PathStep` 同義，但不跨 package 共用型別。
+    struct PathStep: Hashable, Sendable {
+      let position: Int
+      let segLength: Int
+      let gramOrder: Int32
+    }
+
+    /// 內部求解結果：公開的 `CandidatePath` 不含座標，故另存一份供 `run` 寫回節點。
+    struct SolvedPath: Hashable, Sendable {
+      let steps: [PathStep]
+      let grams: [Yukuaki.GramInPath]
+      let score: Double
+
+      var text: String { grams.joinedSentence }
+    }
+
     /// 求解最佳路徑（可帶入節點候選索引之快取）。
     /// - Parameters:
     ///   - segments: 節點格。會被就地寫回。
@@ -176,7 +192,31 @@ extension Yukuaki {
       cache: inout [QueryKey: NodePlan]
     )
       -> (path: [Yukuaki.GramInPath], score: Double) {
-      guard !segments.isEmpty, keyCount > 0 else { return ([], 0) }
+      let paths = findPaths(
+        segments: segments,
+        keyCount: keyCount,
+        keys: keys,
+        cache: &cache,
+        limit: 1
+      )
+      guard let best = paths.first else { return ([], 0) }
+      for step in best.steps {
+        segments[step.position]?[step.segLength]?.adopt(gramIndex: Int(step.gramOrder))
+      }
+      return (best.grams, best.score)
+    }
+
+    /// 求解至多 `limit` 條互異的完整路徑，不寫回任何節點狀態。
+    static func findPaths(
+      segments: [Int: Yukuaki.Segment],
+      keyCount: Int,
+      keys: [Yukuaki.PossibleKey]?,
+      cache: inout [QueryKey: NodePlan],
+      limit: Int
+    )
+      -> [SolvedPath] {
+      guard limit > 0, !segments.isEmpty, keyCount > 0 else { return [] }
+      let width = max(1, limit)
 
       // 先替每個節點取得（或補編）候選索引，同時收集「會被當作前文引用」的詞值。
       // 只有這些詞值才可能影響之後的估值；其餘詞值即使被記進狀態，也永遠命不中任何
@@ -233,7 +273,7 @@ extension Yukuaki {
 
       var states = [State]()
       var layers = [[Int]](repeating: [], count: keyCount + 1)
-      var layerLookup = [[Ctxt: Int]](repeating: [:], count: keyCount + 1)
+      var buckets = [[Ctxt: [Int]]](repeating: [:], count: keyCount + 1)
 
       states.append(.init(
         position: 0,
@@ -247,9 +287,16 @@ extension Yukuaki {
         segLength: 0
       ))
       layers[0].append(0)
-      layerLookup[0][Ctxt(previous: nil, anterior: nil)] = 0
+      buckets[0][Ctxt(previous: nil, anterior: nil)] = [0]
 
-      /// 把一筆候選接到 `parentID` 之後；同一 (位置, 前文) 只留分數最高者、同分首見者勝。
+      /// 分數高者先；同分按狀態 ID（即插入序）先者先。
+      func ordered(_ lhs: Int, _ rhs: Int) -> Bool {
+        if states[lhs].score != states[rhs].score { return states[lhs].score > states[rhs].score }
+        return lhs < rhs
+      }
+
+      /// 把一筆候選接到 `parentID` 之後；同一 (位置, 前文) 保留至多 `width` 條。
+      /// 桶未滿時追加；桶已滿時只有嚴格更高分才就地替換最差的一條，同分首見者勝。
       func expand(
         order: Int32,
         score: Double,
@@ -267,34 +314,31 @@ extension Yukuaki {
           previous: relevantTokens.contains(currentToken) ? currentToken : nil,
           anterior: parent.previous
         )
-        if let existingID = layerLookup[nextStart][ctxt] {
-          guard candidateScore > states[existingID].score else { return }
-          states[existingID] = State(
-            position: nextStart - segLength,
-            previous: ctxt.previous,
-            anterior: ctxt.anterior,
-            score: candidateScore,
-            parentID: parentID,
-            gram: gram,
-            gramOrder: order,
-            isExplicit: isExplicit,
-            segLength: segLength
-          )
-        } else {
-          layerLookup[nextStart][ctxt] = states.count
-          layers[nextStart].append(states.count)
-          states.append(State(
-            position: nextStart - segLength,
-            previous: ctxt.previous,
-            anterior: ctxt.anterior,
-            score: candidateScore,
-            parentID: parentID,
-            gram: gram,
-            gramOrder: order,
-            isExplicit: isExplicit,
-            segLength: segLength
-          ))
+        let candidate = State(
+          position: nextStart - segLength,
+          previous: ctxt.previous,
+          anterior: ctxt.anterior,
+          score: candidateScore,
+          parentID: parentID,
+          gram: gram,
+          gramOrder: order,
+          isExplicit: isExplicit,
+          segLength: segLength
+        )
+        var bucket = buckets[nextStart][ctxt] ?? []
+        if bucket.count < width {
+          let newID = states.count
+          states.append(candidate)
+          layers[nextStart].append(newID)
+          bucket.append(newID)
+          bucket.sort(by: ordered)
+          buckets[nextStart][ctxt] = bucket
+          return
         }
+        guard let worstID = bucket.last, candidateScore > states[worstID].score else { return }
+        states[worstID] = candidate
+        bucket.sort(by: ordered)
+        buckets[nextStart][ctxt] = bucket
       }
 
       for currentStart in 0 ..< keyCount {
@@ -389,25 +433,34 @@ extension Yukuaki {
         }
       }
 
-      // 終點的狀態可能不只一個（尾端還有沒被用掉的前文），取分數最高者；同分首見者勝。
-      guard var bestID = layers[keyCount].first else { return ([], 0) }
-      for stateID in layers[keyCount] where states[stateID].score > states[bestID].score {
-        bestID = stateID
-      }
-
-      var path = [Yukuaki.GramInPath]()
-      var cursor = bestID
-      while cursor >= 0 {
-        let state = states[cursor]
-        if let gram = state.gram {
-          path.append(.init(gram: gram, isExplicit: state.isExplicit))
-          // 只在已經確定的勝出路徑上寫回節點狀態。DP 進行中不去動節點，
-          // 否則同一節點會被「最後一次估值」污染，多假設之間的比較就不再可信。
-          segments[state.position]?[state.segLength]?.adopt(gramIndex: Int(state.gramOrder))
+      // 終點可能有多條；按分數與插入序排序，再按 text 去重，取前 limit 條。
+      let terminalIDs = layers[keyCount].sorted(by: ordered)
+      var result = [SolvedPath]()
+      var seenTexts = Set<String>()
+      for stateID in terminalIDs {
+        var steps = [PathStep]()
+        var grams = [Yukuaki.GramInPath]()
+        var cursor = stateID
+        while cursor >= 0 {
+          let state = states[cursor]
+          if let gram = state.gram {
+            steps.append(.init(
+              position: state.position, segLength: state.segLength, gramOrder: state.gramOrder
+            ))
+            grams.append(.init(gram: gram, isExplicit: state.isExplicit))
+          }
+          cursor = state.parentID
         }
-        cursor = state.parentID
+        let candidate = SolvedPath(
+          steps: Array(steps.reversed()),
+          grams: Array(grams.reversed()),
+          score: states[stateID].score
+        )
+        guard seenTexts.insert(candidate.text).inserted else { continue }
+        result.append(candidate)
+        if result.count == width { break }
       }
-      return (Array(path.reversed()), states[bestID].score)
+      return result
     }
 
     /// 替節點編一份候選索引。只掃一遍元圖陣列。

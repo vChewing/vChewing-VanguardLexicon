@@ -134,34 +134,19 @@ extension Yukuaki {
       }
     }
 
-    /// 以 beam search 取得最靠前的若干條候選路徑。
-    /// - Note: 這是近似 k-best：每個位置只保留分數最高的 `limit` 條部分路徑。
-    public func topPaths(limit: Int = 5) -> [CandidatePath] {
+    /// 以 per-state top-K 取得最靠前的若干條候選路徑。
+    /// - Note: 與 `PathFinder.run` 共用同一套展開規則；第一條必定等於 `assemble()`。
+    public func topPaths(limit: Int = 8) -> [CandidatePath] {
       guard !segments.isEmpty, !keys.isEmpty else { return [] }
       let width = max(1, limit)
-      var partials: [Int: [CandidatePath]] = [0: [.init(grams: [], score: 0)]]
-      for position in 0 ..< keys.count {
-        guard let arrivals = partials[position], !arrivals.isEmpty else { continue }
-        guard let segment = segments[position] else { continue }
-        for arrival in arrivals {
-          let previous = arrival.grams.last?.value
-          let anterior = arrival.grams.dropLast().last?.value
-          for length in segment.keys.sorted() {
-            guard let node = segment[length] else { continue }
-            let evaluation = node.evaluate(previous: previous, anterior: anterior)
-            guard let gram = evaluation.gram else { continue }
-            var grams = arrival.grams
-            grams.append(.init(gram: gram, isExplicit: node.isExplicitlyOverridden))
-            let next = CandidatePath(grams: grams, score: arrival.score + evaluation.score)
-            partials[position + length, default: []].append(next)
-          }
-        }
-        for (arrivalPosition, list) in partials where list.count > width {
-          partials[arrivalPosition] = Array(list.sorted { $0.score > $1.score }.prefix(width))
-        }
-      }
-      let finals = partials[keys.count] ?? []
-      return Array(finals.sorted { $0.score > $1.score }.prefix(width))
+      let paths = Yukuaki.PathFinder.findPaths(
+        segments: segments,
+        keyCount: keys.count,
+        keys: keys,
+        cache: &pathFinderPlanCache,
+        limit: width
+      )
+      return paths.map { CandidatePath(grams: $0.grams, score: $0.score) }
     }
 
     // MARK: Internal

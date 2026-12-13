@@ -163,6 +163,40 @@ struct YukuakiAssemblyTests {
     #expect(paths.allSatisfy { $0.keyArray == ["ㄅㄚ", "ㄅㄚ"] })
   }
 
+  @Test("topPaths 第一條與 assemble 逐字、逐分相同")
+  func topPathsFirstMatchesAssemble() throws {
+    let lexicon = StubLexicon(grams: [
+      unigram("ㄅㄚ", "八", -3),
+      unigram("ㄅㄚ", "巴", -5),
+      multiGram(["ㄅㄚ"], "巴", -2, previous: "八"),
+    ])
+    let assembler = lexicon.assembler()
+    try assembler.insertKeys(["ㄅㄚ", "ㄅㄚ"])
+    let assembled = assembler.assembleWithScore()
+    let paths = assembler.topPaths(limit: 8)
+    #expect(paths.first?.text == assembled.path.joinedSentence)
+    #expect(paths.first?.score == assembled.score)
+    #expect(Set(paths.map(\.text)).count == paths.count)
+    let single = assembler.topPaths(limit: 1)
+    #expect(single.count == 1)
+    #expect(single.first?.text == assembled.path.joinedSentence)
+    #expect(single.first?.score == assembled.score)
+  }
+
+  @Test("topPaths 不改動已定案的組句")
+  func topPathsDoesNotMutateAssembledSentence() throws {
+    let lexicon = StubLexicon(grams: [
+      unigram("ㄅㄚ", "八", -3),
+      unigram("ㄅㄚ", "巴", -5),
+    ])
+    let assembler = lexicon.assembler()
+    try assembler.insertKeys(["ㄅㄚ", "ㄅㄚ"])
+    _ = assembler.assembleWithScore()
+    let sentence = assembler.assembledSentence
+    _ = assembler.topPaths(limit: 8)
+    #expect(assembler.assembledSentence == sentence)
+  }
+
   @Test("節點格的幅節長度上限會被 Cartesian 預算壓低")
   func cartesianBudgetShrinksSegLength() throws {
     let keys = (0 ..< 12).map { "ㄅ\($0)" }

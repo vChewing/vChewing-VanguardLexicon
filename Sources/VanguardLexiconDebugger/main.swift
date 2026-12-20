@@ -95,6 +95,18 @@ struct DebuggerOptions {
           throw DebuggerError.usage("`--cases` 需要正整數。")
         }
         self.verifyCases = value
+      case "--context":
+        rerankContexts.append(try nextValue())
+      case "--rerankJSON":
+        self.rerankJSONPath = try nextValue()
+      case "--rerankLimit":
+        let raw = try nextValue()
+        guard let value = Int(raw), (1 ... 256).contains(value) else {
+          throw DebuggerError.usage("`--rerankLimit` 需為 1...256 之整數。")
+        }
+        self.rerankLimit = value
+      case "--coverageReport":
+        self.coverageReportPath = try nextValue()
       case "--json", "-j":
         self.wantsJSON = true
       case "--verbose", "-v":
@@ -107,6 +119,30 @@ struct DebuggerOptions {
         throw DebuggerError.usage("未知的參數 `\(argument)`。使用 `--help` 查閱用法。")
       }
       index += 1
+    }
+    if rerankJSONPath != nil, verifyPath != nil {
+      throw DebuggerError.usage("`--rerankJSON` 只支援 `--readingChain` 模式，不可與 `--verify` 並用。")
+    }
+    if rerankJSONPath != nil, dumpKey != nil {
+      throw DebuggerError.usage("`--rerankJSON` 不可與 `--dumpKey` 並用。")
+    }
+    if !rerankContexts.isEmpty, rerankJSONPath == nil {
+      throw DebuggerError.usage("`--context` 需與 `--rerankJSON` 並用（Yukuaki 組句本身不使用前文）。")
+    }
+    if rerankLimit != 16, rerankJSONPath == nil {
+      throw DebuggerError.usage("`--rerankLimit` 需與 `--rerankJSON` 並用。")
+    }
+    if coverageReportPath != nil {
+      guard rerankJSONPath != nil else {
+        throw DebuggerError.usage("`--coverageReport` 需與 `--rerankJSON` 並用。")
+      }
+      guard !expecteds.isEmpty else {
+        throw DebuggerError.usage("`--coverageReport` 需與 `--expected` 並用。")
+      }
+    }
+    if !rerankContexts.isEmpty, readingChains.count != 1,
+       rerankContexts.count != 1, rerankContexts.count != readingChains.count {
+      throw DebuggerError.usage("`--context` 可給 1 次（全部案例共用）或與 `--readingChain` 同數（逐案配對）。")
     }
   }
 
@@ -167,6 +203,22 @@ struct DebuggerOptions {
         故亦可用來確認某個讀音在該軌究竟有沒有詞條。
     --json, -j
         以 JSON 輸出（便於 LLM 或其他工具消費）。
+    --context <字串>
+        選用；搭配 --rerankJSON 時寫入每個 rerank 請求的 context（前文）。
+        可重複：給 1 次時全部案例共用；給與 --readingChain 同數時逐案配對。
+        Yukuaki 組句本身不使用前文；未指定時為空字串。
+    --rerankJSON <路徑>
+        另存一份 JSON Lines（每行一個 JSON-RPC 2.0 訊息），可直接餵給 DOTF
+        reranker 的 stdio MCP server：開頭為 initialize 與
+        notifications/initialized，隨後每個 --readingChain 各一筆
+        tools/call（tool：rerank）。readingChain 為解析後的注音鏈、
+        candidates 取組句至多前 16 條路徑（含 text、score、readingKeys）；
+        可用 `--rerankLimit <1...256>` 調整候選數上限（評測用）。
+    --rerankLimit <整數>
+        搭配 --rerankJSON 時覆寫每案候選數上限（預設 16）。
+    --coverageReport <路徑>
+        搭配 --rerankJSON 與 --expected：每案例輸出一行 JSON，含 inTop16／
+        inTop24／inTop32 與辭典節點路徑存在性 inDictionary。
     --verbose, -v
         額外傾印節點格（每個起點、每個幅節長度底下的候選詞條）。
     --noAdvice
@@ -195,6 +247,10 @@ struct DebuggerOptions {
   var separator: Character?
   var topPathCount = 3
   var maxChunkLength = 10
+  var rerankContexts = [String]()
+  var rerankJSONPath: String?
+  var rerankLimit = 16
+  var coverageReportPath: String?
   var wantsJSON = false
   var isVerbose = false
   var wantsAdvice = true
@@ -374,6 +430,36 @@ struct DebuggerRunner {
     /// 跨句交叉驗證：甲句的提案套到乙句上，會不會把乙句弄壞。
     let conflicts = detectConflicts(cases, advisor: advisor)
 
+    if let rerankJSONPath = options.rerankJSONPath {
+      let payloadCases = cases.enumerated().map { index, item in
+        let context: String
+        if options.rerankContexts.isEmpty {
+          context = ""
+        } else if options.rerankContexts.count == 1 {
+          context = options.rerankContexts[0]
+        } else {
+          context = options.rerankContexts[index]
+        }
+        return RerankJSONLCase(
+          readingChain: item.resolved.chain,
+          candidates: item.assembler.topPaths(limit: options.rerankLimit),
+          context: context
+        )
+      }
+      try RerankJSONLWriter.write(
+        cases: payloadCases,
+        limit: options.rerankLimit,
+        to: rerankJSONPath
+      )
+      if let coverageReportPath = options.coverageReportPath {
+        try writeCoverageReport(
+          cases: cases,
+          options: options,
+          to: coverageReportPath
+        )
+      }
+    }
+
     if options.wantsJSON {
       try printJSON(cases: cases, conflicts: conflicts)
     } else {
@@ -397,6 +483,44 @@ struct DebuggerRunner {
     { [reader] possibleKeys in
       reader.grams(forKeys: possibleKeys.representativeKeys)
     }
+  }
+
+  private func writeCoverageReport(
+    cases: [CaseRun],
+    options: DebuggerOptions,
+    to path: String
+  ) throws {
+    guard options.expecteds.count == cases.count else {
+      throw DebuggerError.usage("`--coverageReport` 需要每個案例都有對應的 `--expected`。")
+    }
+    var lines = [String]()
+    for (index, item) in cases.enumerated() {
+      let expected = options.expecteds[index]
+      func covers(_ limit: Int) -> Bool {
+        item.assembler.topPaths(limit: limit).contains { $0.text == expected }
+      }
+      let row: [String: Any] = [
+        "index": index,
+        "expected": expected,
+        "inTop16": covers(16),
+        "inTop24": covers(24),
+        "inTop32": covers(32),
+        "inDictionary": item.assembler.hasDictionaryPath(matching: expected),
+        "rerankLimit": options.rerankLimit,
+        "candidateCountAtLimit": item.assembler.topPaths(limit: options.rerankLimit).count,
+      ]
+      let data = try JSONSerialization.data(withJSONObject: row, options: [.sortedKeys])
+      guard let line = String(data: data, encoding: .utf8) else {
+        throw DebuggerError.usage("coverage report 編碼失敗。")
+      }
+      lines.append(line)
+    }
+    let url = URL(fileURLWithPath: path).standardizedFileURL
+    try FileManager.default.createDirectory(
+      at: url.deletingLastPathComponent(),
+      withIntermediateDirectories: true
+    )
+    try (lines.joined(separator: "\n") + "\n").write(to: url, atomically: true, encoding: .utf8)
   }
 
   private func detectConflicts(_ cases: [CaseRun], advisor: Yukuaki.Advisor) -> [Conflict] {

@@ -134,34 +134,54 @@ extension Yukuaki {
       }
     }
 
-    /// 以 beam search 取得最靠前的若干條候選路徑。
-    /// - Note: 這是近似 k-best：每個位置只保留分數最高的 `limit` 條部分路徑。
-    public func topPaths(limit: Int = 5) -> [CandidatePath] {
-      guard !segments.isEmpty, !keys.isEmpty else { return [] }
-      let width = max(1, limit)
-      var partials: [Int: [CandidatePath]] = [0: [.init(grams: [], score: 0)]]
-      for position in 0 ..< keys.count {
-        guard let arrivals = partials[position], !arrivals.isEmpty else { continue }
-        guard let segment = segments[position] else { continue }
-        for arrival in arrivals {
-          let previous = arrival.grams.last?.value
-          let anterior = arrival.grams.dropLast().last?.value
-          for length in segment.keys.sorted() {
-            guard let node = segment[length] else { continue }
-            let evaluation = node.evaluate(previous: previous, anterior: anterior)
-            guard let gram = evaluation.gram else { continue }
-            var grams = arrival.grams
-            grams.append(.init(gram: gram, isExplicit: node.isExplicitlyOverridden))
-            let next = CandidatePath(grams: grams, score: arrival.score + evaluation.score)
-            partials[position + length, default: []].append(next)
+    /// 檢查辭典節點格中是否存在能精確組出 `text` 的路徑（不看分數與 top-K 配額）。
+    public func hasDictionaryPath(matching text: String) -> Bool {
+      guard !keys.isEmpty else { return false }
+      let target = Array(text)
+      guard !target.isEmpty else { return false }
+      let keyCount = keys.count
+      var reachable = [[Bool]](
+        repeating: [Bool](repeating: false, count: target.count + 1),
+        count: keyCount + 1
+      )
+      reachable[0][0] = true
+      for position in 0 ..< keyCount {
+        for offset in 0 ... target.count where reachable[position][offset] {
+          guard let segment = segments[position] else { continue }
+          for (segLength, node) in segment {
+            let nextPosition = position + segLength
+            guard nextPosition <= keyCount else { continue }
+            for gram in node.grams {
+              let chars = Array(gram.current)
+              guard !chars.isEmpty, offset + chars.count <= target.count else { continue }
+              guard Array(target[offset ..< (offset + chars.count)]) == chars else { continue }
+              reachable[nextPosition][offset + chars.count] = true
+            }
           }
         }
-        for (arrivalPosition, list) in partials where list.count > width {
-          partials[arrivalPosition] = Array(list.sorted { $0.score > $1.score }.prefix(width))
-        }
       }
-      let finals = partials[keys.count] ?? []
-      return Array(finals.sorted { $0.score > $1.score }.prefix(width))
+      return reachable[keyCount][target.count]
+    }
+
+    /// 以 per-state top-K 取得最靠前的若干條候選路徑。    /// 以 per-state top-K 取得最靠前的若干條候選路徑。
+    /// - Note: 與 `PathFinder.run` 共用同一套展開規則；第一條必定等於 `assemble()`。
+    public func topPaths(limit: Int = 8) -> [CandidatePath] {
+      guard !segments.isEmpty, !keys.isEmpty else { return [] }
+      let width = max(1, limit)
+      let paths = Yukuaki.PathFinder.findPaths(
+        segments: segments,
+        keyCount: keys.count,
+        keys: keys,
+        cache: &pathFinderPlanCache,
+        limit: width
+      )
+      let expanded = Self.expandedPaths(
+        from: paths,
+        segments: segments,
+        keyCount: keys.count,
+        limit: width
+      )
+      return expanded.map { CandidatePath(grams: $0.grams, score: $0.score) }
     }
 
     // MARK: Internal
@@ -183,6 +203,97 @@ extension Yukuaki {
     private let gramQuerier: Yukuaki.GramQuerier
     private let gramAvailabilityChecker: Yukuaki.GramAvailabilityChecker?
     private var gramQueryCache = [QueryCacheKey: [Yukuaki.Gram]]()
+
+    /// 在 DP 路徑之外補入局部鄰近候選，再按分數取前 `limit` 條；首條恆為 DP 首選。
+    private static func expandedPaths(
+      from paths: [Yukuaki.PathFinder.SolvedPath],
+      segments: [Int: Yukuaki.Segment],
+      keyCount: Int,
+      limit: Int
+    )
+      -> [Yukuaki.PathFinder.SolvedPath] {
+      guard limit > 1, let baseline = paths.first else { return paths }
+      var candidates = paths
+      var seen = Set(paths.map(\.text))
+      let neighborBudget = max(limit * 8, 64)
+      let bases = Array(paths.prefix(4))
+      let perBase = max(1, neighborBudget / max(bases.count, 1))
+      for base in bases {
+        for neighbor in Yukuaki.PathFinder.localNeighborPaths(
+          around: base,
+          segments: segments,
+          keyCount: keyCount,
+          budget: perBase
+        ) where seen.insert(neighbor.text).inserted {
+          candidates.append(neighbor)
+        }
+      }
+      let rest = candidates.dropFirst().sorted { lhs, rhs in
+        if lhs.score != rhs.score { return lhs.score > rhs.score }
+        if lhs.text != rhs.text { return lhs.text < rhs.text }
+        return lhs.steps.count < rhs.steps.count
+      }
+      if limit <= 8 { return [baseline] + Array(rest.prefix(limit - 1)) }
+      var primary = [Yukuaki.PathFinder.SolvedPath]()
+      var deferred = [Yukuaki.PathFinder.SolvedPath]()
+      var lastGroupScore = baseline.score
+      for candidate in rest {
+        if abs(candidate.score - lastGroupScore) <= 1e-12 {
+          deferred.append(candidate)
+        } else {
+          lastGroupScore = candidate.score
+          primary.append(candidate)
+        }
+      }
+      var groups = [String: [Yukuaki.PathFinder.SolvedPath]]()
+      var groupOrder = [String]()
+      for candidate in primary + deferred {
+        let key = Self.expandedPathDiversityKey(candidate, baseline: baseline)
+        if groups[key] == nil { groupOrder.append(key) }
+        groups[key, default: []].append(candidate)
+      }
+      var selected = [Yukuaki.PathFinder.SolvedPath]()
+      var round = 0
+      var progressed = true
+      while selected.count < limit - 1, progressed {
+        progressed = false
+        for key in groupOrder {
+          guard selected.count < limit - 1 else { break }
+          guard let group = groups[key], round < group.count else { continue }
+          selected.append(group[round])
+          progressed = true
+        }
+        round += 1
+      }
+      return [baseline] + selected
+    }
+
+    /// 候選相對 baseline 的改動特徵：同切段取被改動位置的詞值，異切段取切段鍵。
+    private static func expandedPathDiversityKey(
+      _ path: Yukuaki.PathFinder.SolvedPath,
+      baseline: Yukuaki.PathFinder.SolvedPath
+    )
+      -> String {
+      let sameSegmentation = path.steps.count == baseline.steps.count
+        && zip(path.steps, baseline.steps).allSatisfy {
+          $0.position == $1.position && $0.segLength == $1.segLength
+        }
+      guard sameSegmentation else {
+        let key = path.steps.map { "\($0.position):\($0.segLength)" }.joined(separator: ",")
+        return "seg:\(key)"
+      }
+      var changed = [String]()
+      for index in path.grams.indices {
+        let pathGram = path.grams[index]
+        let baselineGram = baseline.grams[index]
+        guard pathGram.value != baselineGram.value
+          || pathGram.keyArray != baselineGram.keyArray
+        else { continue }
+        changed.append("\(path.steps[index].position):\(path.steps[index].segLength)")
+      }
+      if changed.isEmpty { return "same" }
+      return "pos:" + changed.joined(separator: "|")
+    }
 
     /// 依 Cartesian 展開量決定實際可用的幅節上限。
     private static func effectiveMaxSegLength(keys: [Yukuaki.PossibleKey], maxSegLength: Int) -> Int {

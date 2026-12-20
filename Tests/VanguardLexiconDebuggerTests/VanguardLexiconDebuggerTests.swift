@@ -234,6 +234,52 @@ struct DebuggerOptionsTests {
     #expect(DebuggerOptions.usage.contains("--readingChain"))
     #expect(DebuggerOptions.usage.contains("--expected"))
   }
+
+  @Test("--rerankJSON 解析檔案路徑")
+  func parsesRerankJSONPath() throws {
+    let options = try DebuggerOptions(arguments: [
+      "-k", "ㄅㄚ", "--rerankJSON", "out/rerank.jsonl",
+    ])
+    #expect(options.rerankJSONPath == "out/rerank.jsonl")
+    #expect(DebuggerOptions.usage.contains("--rerankJSON"))
+  }
+
+  @Test("--rerankJSON 不可與批次驗證或 dumpKey 並用")
+  func rejectsRerankJSONWithOtherModes() {
+    #expect(throws: DebuggerError.self) {
+      try DebuggerOptions(arguments: [
+        "--verify", "backlog.tsv", "--corpus", "corpus.jsonl",
+        "--rerankJSON", "out.jsonl",
+      ])
+    }
+    #expect(throws: DebuggerError.self) {
+      try DebuggerOptions(arguments: [
+        "--dumpKey", "ㄅㄚ", "--rerankJSON", "out.jsonl",
+      ])
+    }
+  }
+
+  @Test("--context 需與 --rerankJSON 並用且可與案例逐案配對")
+  func parsesRerankContext() throws {
+    let options = try DebuggerOptions(arguments: [
+      "-k", "ㄅㄚ", "--rerankJSON", "out.jsonl", "--context", "前文",
+    ])
+    #expect(options.rerankContexts == ["前文"])
+    #expect(throws: DebuggerError.self) {
+      try DebuggerOptions(arguments: ["-k", "ㄅㄚ", "--context", "前文"])
+    }
+    let paired = try DebuggerOptions(arguments: [
+      "-k", "ㄅㄚ", "-k", "ㄆㄚ", "--rerankJSON", "out.jsonl",
+      "--context", "前文甲", "--context", "前文乙",
+    ])
+    #expect(paired.rerankContexts == ["前文甲", "前文乙"])
+    #expect(throws: DebuggerError.self) {
+      try DebuggerOptions(arguments: [
+        "-k", "ㄅㄚ", "-k", "ㄆㄚ", "--rerankJSON", "out.jsonl",
+        "--context", "前文甲", "--context", "前文乙", "--context", "前文丙",
+      ])
+    }
+  }
 }
 
 // MARK: - ReadingChainResolverTests

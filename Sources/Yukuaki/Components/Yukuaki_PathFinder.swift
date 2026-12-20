@@ -163,6 +163,22 @@ extension Yukuaki {
       var contextTokens: Set<ContextToken> = []
     }
 
+    /// 候選路徑上的一格；與 Homa 的 `PathStep` 同義，但不跨 package 共用型別。
+    struct PathStep: Hashable, Sendable {
+      let position: Int
+      let segLength: Int
+      let gramOrder: Int32
+    }
+
+    /// 內部求解結果：公開的 `CandidatePath` 不含座標，故另存一份供 `run` 寫回節點。
+    struct SolvedPath: Hashable, Sendable {
+      let steps: [PathStep]
+      let grams: [Yukuaki.GramInPath]
+      let score: Double
+
+      var text: String { grams.joinedSentence }
+    }
+
     /// 求解最佳路徑（可帶入節點候選索引之快取）。
     /// - Parameters:
     ///   - segments: 節點格。會被就地寫回。
@@ -176,7 +192,31 @@ extension Yukuaki {
       cache: inout [QueryKey: NodePlan]
     )
       -> (path: [Yukuaki.GramInPath], score: Double) {
-      guard !segments.isEmpty, keyCount > 0 else { return ([], 0) }
+      let paths = findPaths(
+        segments: segments,
+        keyCount: keyCount,
+        keys: keys,
+        cache: &cache,
+        limit: 1
+      )
+      guard let best = paths.first else { return ([], 0) }
+      for step in best.steps {
+        segments[step.position]?[step.segLength]?.adopt(gramIndex: Int(step.gramOrder))
+      }
+      return (best.grams, best.score)
+    }
+
+    /// 求解至多 `limit` 條互異的完整路徑，不寫回任何節點狀態。
+    static func findPaths(
+      segments: [Int: Yukuaki.Segment],
+      keyCount: Int,
+      keys: [Yukuaki.PossibleKey]?,
+      cache: inout [QueryKey: NodePlan],
+      limit: Int
+    )
+      -> [SolvedPath] {
+      guard limit > 0, !segments.isEmpty, keyCount > 0 else { return [] }
+      let width = max(1, limit)
 
       // 先替每個節點取得（或補編）候選索引，同時收集「會被當作前文引用」的詞值。
       // 只有這些詞值才可能影響之後的估值；其餘詞值即使被記進狀態，也永遠命不中任何
@@ -233,7 +273,7 @@ extension Yukuaki {
 
       var states = [State]()
       var layers = [[Int]](repeating: [], count: keyCount + 1)
-      var layerLookup = [[Ctxt: Int]](repeating: [:], count: keyCount + 1)
+      var buckets = [[Ctxt: [Int]]](repeating: [:], count: keyCount + 1)
 
       states.append(.init(
         position: 0,
@@ -247,9 +287,16 @@ extension Yukuaki {
         segLength: 0
       ))
       layers[0].append(0)
-      layerLookup[0][Ctxt(previous: nil, anterior: nil)] = 0
+      buckets[0][Ctxt(previous: nil, anterior: nil)] = [0]
 
-      /// 把一筆候選接到 `parentID` 之後；同一 (位置, 前文) 只留分數最高者、同分首見者勝。
+      /// 分數高者先；同分按狀態 ID（即插入序）先者先。
+      func ordered(_ lhs: Int, _ rhs: Int) -> Bool {
+        if states[lhs].score != states[rhs].score { return states[lhs].score > states[rhs].score }
+        return lhs < rhs
+      }
+
+      /// 把一筆候選接到 `parentID` 之後；同一 (位置, 前文) 保留至多 `width` 條。
+      /// 桶未滿時追加；桶已滿時只有嚴格更高分才就地替換最差的一條，同分首見者勝。
       func expand(
         order: Int32,
         score: Double,
@@ -267,34 +314,31 @@ extension Yukuaki {
           previous: relevantTokens.contains(currentToken) ? currentToken : nil,
           anterior: parent.previous
         )
-        if let existingID = layerLookup[nextStart][ctxt] {
-          guard candidateScore > states[existingID].score else { return }
-          states[existingID] = State(
-            position: nextStart - segLength,
-            previous: ctxt.previous,
-            anterior: ctxt.anterior,
-            score: candidateScore,
-            parentID: parentID,
-            gram: gram,
-            gramOrder: order,
-            isExplicit: isExplicit,
-            segLength: segLength
-          )
-        } else {
-          layerLookup[nextStart][ctxt] = states.count
-          layers[nextStart].append(states.count)
-          states.append(State(
-            position: nextStart - segLength,
-            previous: ctxt.previous,
-            anterior: ctxt.anterior,
-            score: candidateScore,
-            parentID: parentID,
-            gram: gram,
-            gramOrder: order,
-            isExplicit: isExplicit,
-            segLength: segLength
-          ))
+        let candidate = State(
+          position: nextStart - segLength,
+          previous: ctxt.previous,
+          anterior: ctxt.anterior,
+          score: candidateScore,
+          parentID: parentID,
+          gram: gram,
+          gramOrder: order,
+          isExplicit: isExplicit,
+          segLength: segLength
+        )
+        var bucket = buckets[nextStart][ctxt] ?? []
+        if bucket.count < width {
+          let newID = states.count
+          states.append(candidate)
+          layers[nextStart].append(newID)
+          bucket.append(newID)
+          bucket.sort(by: ordered)
+          buckets[nextStart][ctxt] = bucket
+          return
         }
+        guard let worstID = bucket.last, candidateScore > states[worstID].score else { return }
+        states[worstID] = candidate
+        bucket.sort(by: ordered)
+        buckets[nextStart][ctxt] = bucket
       }
 
       for currentStart in 0 ..< keyCount {
@@ -389,25 +433,357 @@ extension Yukuaki {
         }
       }
 
-      // 終點的狀態可能不只一個（尾端還有沒被用掉的前文），取分數最高者；同分首見者勝。
-      guard var bestID = layers[keyCount].first else { return ([], 0) }
-      for stateID in layers[keyCount] where states[stateID].score > states[bestID].score {
-        bestID = stateID
+      // 終點可能有多條；按分數與插入序排序，再按 text 去重，取前 limit 條。
+      let terminalIDs = layers[keyCount].sorted(by: ordered)
+      var result = [SolvedPath]()
+      var seenTexts = Set<String>()
+      for stateID in terminalIDs {
+        var steps = [PathStep]()
+        var grams = [Yukuaki.GramInPath]()
+        var cursor = stateID
+        while cursor >= 0 {
+          let state = states[cursor]
+          if let gram = state.gram {
+            steps.append(.init(
+              position: state.position, segLength: state.segLength, gramOrder: state.gramOrder
+            ))
+            grams.append(.init(gram: gram, isExplicit: state.isExplicit))
+          }
+          cursor = state.parentID
+        }
+        let candidate = SolvedPath(
+          steps: Array(steps.reversed()),
+          grams: Array(grams.reversed()),
+          score: states[stateID].score
+        )
+        guard seenTexts.insert(candidate.text).inserted else { continue }
+        result.append(candidate)
+        if result.count == width { break }
+      }
+      return result
+    }
+
+    /// 由 base 路徑產生局部鄰近候選：同節點替代單元圖、多字詞拆分、跨幅節整併。
+    ///
+    /// 與 Homa 的重排候選擴充同構：三類候選各分預算，於各位置之間輪流取用，
+    /// 避免句首眾多同音字吃光配額而令句尾替代字或整併切段永遠進不了候選池。
+    static func localNeighborPaths(
+      around base: SolvedPath,
+      segments: [Int: Yukuaki.Segment],
+      keyCount: Int,
+      budget: Int
+    )
+      -> [SolvedPath] {
+      guard budget > 0, base.steps.count == base.grams.count, !base.steps.isEmpty else {
+        return []
+      }
+      var neighbors = [SolvedPath]()
+      var seen = Set<String>([base.text])
+      let baseSteps = base.steps
+      let baseGrams = base.grams
+
+      func validated(_ steps: [PathStep], _ grams: [Yukuaki.GramInPath]) -> SolvedPath? {
+        guard steps.count == grams.count, !steps.isEmpty else { return nil }
+        var expectedStart = 0
+        var total = 0.0
+        var previous: String?
+        var anterior: String?
+        for (step, gramInPath) in zip(steps, grams) {
+          guard step.position == expectedStart,
+                step.segLength > 0,
+                step.position + step.segLength <= keyCount,
+                let node = segments[step.position]?[step.segLength],
+                node.currentOverrideType == nil,
+                !node.isExplicitlyOverridden,
+                node.grams.indices.contains(Int(step.gramOrder))
+          else { return nil }
+          let gram = node.grams[Int(step.gramOrder)]
+          guard gram.current == gramInPath.value, gram.keyArray == gramInPath.keyArray else {
+            return nil
+          }
+          if gram.isUnigram {
+            total += gram.probability
+          } else {
+            let baseline = node.unigramScore
+            guard gram.probability > baseline else { return nil }
+            if gram.hasWildcardPrevious {
+              if let requiredAnterior = gram.anterior, !requiredAnterior.isEmpty,
+                 anterior != requiredAnterior { return nil }
+            } else {
+              guard let previous, !previous.isEmpty, gram.previous == previous else {
+                return nil
+              }
+              if let requiredAnterior = gram.anterior, !requiredAnterior.isEmpty,
+                 anterior != requiredAnterior { return nil }
+            }
+            total += gram.weightedScore(against: baseline)
+          }
+          expectedStart += step.segLength
+          anterior = previous
+          previous = gram.current
+        }
+        guard expectedStart == keyCount, total.isFinite else { return nil }
+        return SolvedPath(steps: steps, grams: grams, score: total)
       }
 
-      var path = [Yukuaki.GramInPath]()
-      var cursor = bestID
-      while cursor >= 0 {
-        let state = states[cursor]
-        if let gram = state.gram {
-          path.append(.init(gram: gram, isExplicit: state.isExplicit))
-          // 只在已經確定的勝出路徑上寫回節點狀態。DP 進行中不去動節點，
-          // 否則同一節點會被「最後一次估值」污染，多假設之間的比較就不再可信。
-          segments[state.position]?[state.segLength]?.adopt(gramIndex: Int(state.gramOrder))
-        }
-        cursor = state.parentID
+      func consider(_ steps: [PathStep], _ grams: [Yukuaki.GramInPath]) {
+        guard neighbors.count < budget,
+              let candidate = validated(steps, grams),
+              seen.insert(candidate.text).inserted
+        else { return }
+        neighbors.append(candidate)
       }
-      return (Array(path.reversed()), states[bestID].score)
+
+      func unigramOrders(of node: Yukuaki.Node) -> [Int] {
+        node.grams.indices
+          .filter { node.grams[$0].isUnigram }
+          .sorted {
+            let lhs = node.grams[$0].probability
+            let rhs = node.grams[$1].probability
+            if lhs != rhs { return lhs > rhs }
+            return $0 < $1
+          }
+      }
+
+      let splitBudget = max(1, budget / 4)
+      let substitutionBudget = max(1, budget / 4)
+      let comboBudget = max(1, budget / 4)
+      let mergeBudget = max(1, budget - splitBudget - substitutionBudget - comboBudget)
+
+      // 多字詞拆分：每格保留多條 unigram 選項，各 step 輪流取用。
+      var splitQueues = [[([PathStep], [Yukuaki.GramInPath])]]()
+      for (index, step) in baseSteps.enumerated() where step.segLength > 1 {
+        var options = [[(order: Int, gram: Yukuaki.Gram)]]()
+        var possible = true
+        for position in step.position ..< (step.position + step.segLength) {
+          guard let node = segments[position]?[1] else {
+            possible = false
+            break
+          }
+          let orders = unigramOrders(of: node)
+          guard !orders.isEmpty else {
+            possible = false
+            break
+          }
+          options.append(orders.prefix(6).map { (order: $0, gram: node.grams[$0]) })
+        }
+        guard possible else { continue }
+        let best = options.map { $0[0] }
+        func replacement(_ choices: [(order: Int, gram: Yukuaki.Gram)]) -> (
+          [PathStep], [Yukuaki.GramInPath]
+        ) {
+          let replacementSteps = choices.enumerated().map { offset, choice in
+            PathStep(
+              position: step.position + offset,
+              segLength: 1,
+              gramOrder: Int32(choice.order)
+            )
+          }
+          let replacementGrams = choices.map { choice in
+            Yukuaki.GramInPath(gram: choice.gram, isExplicit: false)
+          }
+          return (
+            Array(baseSteps[..<index]) + replacementSteps + Array(baseSteps[(index + 1)...]),
+            Array(baseGrams[..<index]) + replacementGrams + Array(baseGrams[(index + 1)...])
+          )
+        }
+        var queue = [(steps: [PathStep], grams: [Yukuaki.GramInPath])]()
+        queue.append(replacement(best))
+        for offset in options.indices {
+          for alternative in options[offset].dropFirst() {
+            var choices = best
+            choices[offset] = alternative
+            queue.append(replacement(choices))
+          }
+        }
+        splitQueues.append(queue)
+      }
+      if !splitQueues.isEmpty {
+        var cursors = [Int](repeating: 0, count: splitQueues.count)
+        var accepted = 0
+        var progressed = true
+        while progressed, accepted < splitBudget, neighbors.count < budget {
+          progressed = false
+          for queueIndex in splitQueues.indices where accepted < splitBudget {
+            guard cursors[queueIndex] < splitQueues[queueIndex].count else { continue }
+            let item = splitQueues[queueIndex][cursors[queueIndex]]
+            cursors[queueIndex] += 1
+            progressed = true
+            let before = neighbors.count
+            consider(item.0, item.1)
+            if neighbors.count > before { accepted += 1 }
+          }
+        }
+      }
+
+      func contextMatches(
+        _ gram: Yukuaki.Gram,
+        previous: String?,
+        anterior: String?
+      )
+        -> Bool {
+        if gram.hasWildcardPrevious {
+          guard let requiredAnterior = gram.anterior, !requiredAnterior.isEmpty
+          else { return true }
+          return anterior == requiredAnterior
+        }
+        guard let previous, !previous.isEmpty, gram.previous == previous else { return false }
+        if let requiredAnterior = gram.anterior, !requiredAnterior.isEmpty {
+          return anterior == requiredAnterior
+        }
+        return true
+      }
+
+      // 同節點其他單元圖與語境／POM 元圖：各位置輪流取用；語境詞優先。
+      var substitutionQueues = [[([PathStep], [Yukuaki.GramInPath])]]()
+      var comboSeeds = [(index: Int, order: Int, gram: Yukuaki.Gram)]()
+      var previousValue: String?
+      var anteriorValue: String?
+      for (index, step) in baseSteps.enumerated() {
+        defer {
+          anteriorValue = previousValue
+          previousValue = baseGrams[index].value
+        }
+        guard let node = segments[step.position]?[step.segLength] else { continue }
+        var choices = [(order: Int, gram: Yukuaki.Gram)]()
+        for order in node.grams.indices where !node.grams[order].isUnigram {
+          guard order != Int(step.gramOrder) else { continue }
+          let gram = node.grams[order]
+          guard gram.probability > node.unigramScore,
+                contextMatches(gram, previous: previousValue, anterior: anteriorValue)
+          else { continue }
+          choices.append((order, gram))
+        }
+        choices.append(
+          contentsOf: unigramOrders(of: node)
+            .filter { $0 != Int(step.gramOrder) }
+            .map { ($0, node.grams[$0]) }
+        )
+        var queue = [([PathStep], [Yukuaki.GramInPath])]()
+        for choice in choices {
+          var steps = baseSteps
+          var grams = baseGrams
+          steps[index] = .init(
+            position: step.position, segLength: step.segLength, gramOrder: Int32(choice.order)
+          )
+          grams[index] = .init(gram: choice.gram, isExplicit: false)
+          queue.append((steps, grams))
+        }
+        if !queue.isEmpty {
+          substitutionQueues.append(queue)
+          if let first = choices.first {
+            comboSeeds.append((index: index, order: first.order, gram: first.gram))
+          }
+        }
+      }
+      if !substitutionQueues.isEmpty {
+        var cursors = [Int](repeating: 0, count: substitutionQueues.count)
+        var accepted = 0
+        var progressed = true
+        while progressed, accepted < substitutionBudget, neighbors.count < budget {
+          progressed = false
+          for queueIndex in substitutionQueues.indices where accepted < substitutionBudget {
+            guard cursors[queueIndex] < substitutionQueues[queueIndex].count else { continue }
+            let item = substitutionQueues[queueIndex][cursors[queueIndex]]
+            cursors[queueIndex] += 1
+            progressed = true
+            let before = neighbors.count
+            consider(item.0, item.1)
+            if neighbors.count > before { accepted += 1 }
+          }
+        }
+      }
+
+      // 兩位置同時替換：取各位置首選替代（語境詞優先）兩兩配對。
+      if comboSeeds.count >= 2 {
+        let seeds = comboSeeds
+          .sorted {
+            if $0.gram.probability != $1.gram.probability {
+              return $0.gram.probability > $1.gram.probability
+            }
+            return $0.index < $1.index
+          }
+          .prefix(8)
+        let seedArray = Array(seeds)
+        var accepted = 0
+        outer: for i in seedArray.indices {
+          for j in seedArray.indices where j > i {
+            var steps = baseSteps
+            var grams = baseGrams
+            for seed in [seedArray[i], seedArray[j]] {
+              guard steps.indices.contains(seed.index) else { continue }
+              let step = baseSteps[seed.index]
+              steps[seed.index] = .init(
+                position: step.position, segLength: step.segLength, gramOrder: Int32(seed.order)
+              )
+              grams[seed.index] = .init(gram: seed.gram, isExplicit: false)
+            }
+            let before = neighbors.count
+            consider(steps, grams)
+            if neighbors.count > before {
+              accepted += 1
+              if accepted >= comboBudget || neighbors.count >= budget { break outer }
+            }
+          }
+        }
+      }
+
+      // 以基準路徑的 step 邊界為界，將連續若干 step 換成同一座標上的一個節點（整併／替代切段）。
+      var mergeQueues = [[([PathStep], [Yukuaki.GramInPath])]]()
+      for startIndex in baseSteps.indices {
+        let startPosition = baseSteps[startIndex].position
+        guard let segment = segments[startPosition] else { continue }
+        var queue = [([PathStep], [Yukuaki.GramInPath])]()
+        for segLength in segment.keys.sorted() {
+          guard let node = segment[segLength] else { continue }
+          let endPosition = startPosition + segLength
+          guard endPosition <= keyCount else { continue }
+          let endIndex: Int
+          if let found = baseSteps.firstIndex(where: { $0.position == endPosition }) {
+            endIndex = found
+          } else if endPosition == keyCount {
+            endIndex = baseSteps.count
+          } else {
+            continue
+          }
+          guard endIndex > startIndex else { continue }
+          let prefixSteps = Array(baseSteps[..<startIndex])
+          let suffixSteps = Array(baseSteps[endIndex...])
+          let prefixGrams = Array(baseGrams[..<startIndex])
+          let suffixGrams = Array(baseGrams[endIndex...])
+          for order in unigramOrders(of: node) {
+            if endIndex == startIndex + 1, order == Int(baseSteps[startIndex].gramOrder),
+               segLength == baseSteps[startIndex].segLength { continue }
+            let steps = prefixSteps + [
+              PathStep(position: startPosition, segLength: segLength, gramOrder: Int32(order)),
+            ] + suffixSteps
+            let grams = prefixGrams + [
+              Yukuaki.GramInPath(gram: node.grams[order], isExplicit: false),
+            ] + suffixGrams
+            queue.append((steps, grams))
+          }
+        }
+        if !queue.isEmpty { mergeQueues.append(queue) }
+      }
+      if !mergeQueues.isEmpty {
+        var cursors = [Int](repeating: 0, count: mergeQueues.count)
+        var accepted = 0
+        var progressed = true
+        while progressed, accepted < mergeBudget, neighbors.count < budget {
+          progressed = false
+          for queueIndex in mergeQueues.indices where accepted < mergeBudget {
+            guard cursors[queueIndex] < mergeQueues[queueIndex].count else { continue }
+            let item = mergeQueues[queueIndex][cursors[queueIndex]]
+            cursors[queueIndex] += 1
+            progressed = true
+            let before = neighbors.count
+            consider(item.0, item.1)
+            if neighbors.count > before { accepted += 1 }
+          }
+        }
+      }
+
+      return neighbors
     }
 
     /// 替節點編一份候選索引。只掃一遍元圖陣列。

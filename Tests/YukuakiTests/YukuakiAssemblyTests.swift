@@ -163,6 +163,149 @@ struct YukuakiAssemblyTests {
     #expect(paths.allSatisfy { $0.keyArray == ["ㄅㄚ", "ㄅㄚ"] })
   }
 
+  @Test("topPaths 第一條與 assemble 逐字、逐分相同")
+  func topPathsFirstMatchesAssemble() throws {
+    let lexicon = StubLexicon(grams: [
+      unigram("ㄅㄚ", "八", -3),
+      unigram("ㄅㄚ", "巴", -5),
+      multiGram(["ㄅㄚ"], "巴", -2, previous: "八"),
+    ])
+    let assembler = lexicon.assembler()
+    try assembler.insertKeys(["ㄅㄚ", "ㄅㄚ"])
+    let assembled = assembler.assembleWithScore()
+    let paths = assembler.topPaths(limit: 8)
+    #expect(paths.first?.text == assembled.path.joinedSentence)
+    #expect(paths.first?.score == assembled.score)
+    #expect(Set(paths.map(\.text)).count == paths.count)
+    let single = assembler.topPaths(limit: 1)
+    #expect(single.count == 1)
+    #expect(single.first?.text == assembled.path.joinedSentence)
+    #expect(single.first?.score == assembled.score)
+  }
+
+  @Test("topPaths 的局部候選不會被句首同音字塞滿")
+  func topPathsCoversLateMerge() throws {
+    let keys = [
+      "ㄅㄚ", "ㄆㄚ", "ㄇㄚ", "ㄈㄚ", "ㄉㄚ", "ㄊㄚ", "ㄋㄚ", "ㄌㄚ", "ㄍㄚ", "ㄎㄚ",
+      "ㄏㄚ", "ㄐㄧ", "ㄑㄧ", "ㄒㄧ", "ㄓ", "ㄔ", "ㄕ", "ㄖ", "ㄗ", "ㄘ",
+    ]
+    var grams = [Yukuaki.Gram]()
+    var baselineChars = [String]()
+    for (index, key) in keys.enumerated() {
+      for order in 0 ..< 10 {
+        let scalar = Unicode.Scalar(0x4E00 + index * 20 + order)!
+        let char = String(Character(scalar))
+        if order == 0 { baselineChars.append(char) }
+        grams.append(unigram(key, char, -Double(order + 1)))
+      }
+    }
+    let mergeChar = String(Character(Unicode.Scalar(0x5FFF)!))
+    grams.append(multiGram([keys[18], keys[19]], mergeChar, -2.5))
+    let assembler = StubLexicon(grams: grams).assembler()
+    try assembler.insertKeys(keys)
+    let paths = assembler.topPaths(limit: 16)
+    #expect(paths.first?.text == baselineChars.joined())
+    #expect(paths.contains { $0.text == baselineChars.dropLast(2).joined() + mergeChar })
+  }
+
+  @Test("topPaths 的跨位置與切段配額保留低分但不同位置／切段的候選")
+  func topPathsKeepsDiversePositionsAndSegmentations() throws {
+    let keys = ["ㄓ", "ㄒㄧㄣ", "ㄏㄠˇ", "ㄉㄜ˙"]
+    var grams = [Yukuaki.Gram]()
+    var baselineChars = [String]()
+    for (index, key) in keys.enumerated() {
+      let scalar = Unicode.Scalar(0x4E00 + index * 40)!
+      let char = String(Character(scalar))
+      baselineChars.append(char)
+      grams.append(unigram(key, char, -1))
+    }
+    for order in 0 ..< 20 {
+      let scalar = Unicode.Scalar(0x5000 + order)!
+      grams.append(unigram(keys[0], String(Character(scalar)), -1.05 - Double(order) * 0.01))
+    }
+    let lastAlt = String(Character(Unicode.Scalar(0x5F00)!))
+    grams.append(unigram(keys[3], lastAlt, -5.0))
+    let assembler = StubLexicon(grams: grams).assembler()
+    try assembler.insertKeys(keys)
+    let paths = assembler.topPaths(limit: 16)
+    #expect(paths.contains { $0.text == baselineChars.dropLast().joined() + lastAlt })
+
+    var mergeGrams = [Yukuaki.Gram]()
+    for (index, key) in keys.prefix(3).enumerated() {
+      let scalar = Unicode.Scalar(0x6000 + index)!
+      mergeGrams.append(unigram(key, String(Character(scalar)), -1))
+    }
+    for order in 0 ..< 10 {
+      let scalar = Unicode.Scalar(0x6100 + order)!
+      mergeGrams.append(multiGram(
+        [keys[0], keys[1]], String(Character(scalar)), -2.1 - Double(order) * 0.05
+      ))
+    }
+    let fullWord = String(Character(Unicode.Scalar(0x6200)!))
+    mergeGrams.append(multiGram([keys[0], keys[1], keys[2]], fullWord, -10))
+    let mergeAssembler = StubLexicon(grams: mergeGrams).assembler()
+    try mergeAssembler.insertKeys(Array(keys.prefix(3)))
+    let mergePaths = mergeAssembler.topPaths(limit: 16)
+    #expect(mergePaths.contains { $0.text == fullWord && $0.grams.count == 1 })
+  }
+
+  @Test("topPaths 的局部候選含兩位置組合與語境元圖")
+  func topPathsIncludesTwoPositionAndContextualCandidates() throws {
+    let comboGrams = [
+      unigram("ㄐㄧㄚˇ", "甲", -1), unigram("ㄧˇ", "乙", -1), unigram("ㄅㄧㄥˇ", "丙", -1),
+      unigram("ㄐㄧㄚˇ", "加", -2), unigram("ㄧˇ", "以", -2), unigram("ㄅㄧㄥˇ", "秉", -2),
+    ]
+    let comboAssembler = StubLexicon(grams: comboGrams).assembler()
+    try comboAssembler.insertKeys(["ㄐㄧㄚˇ", "ㄧˇ", "ㄅㄧㄥˇ"])
+    let comboPaths = comboAssembler.topPaths(limit: 16)
+    let baseline = try #require(comboPaths.first)
+    let doubleChanged = comboPaths.contains { path in
+      let diff = zip(path.text, baseline.text).filter { $0 != $1 }.count
+      return diff == 2
+    }
+    #expect(doubleChanged)
+
+    let contextualGrams = [
+      unigram("ㄐㄧㄚˇ", "甲", -1),
+      unigram("ㄧˇ", "乙", -1),
+      unigram("ㄧˇ", "丙", -2),
+      multiGram(["ㄧˇ"], "乙", -0.5, previous: "甲"),
+      multiGram(["ㄧˇ"], "丙", -0.6, previous: "甲"),
+    ]
+    let contextualAssembler = StubLexicon(grams: contextualGrams).assembler()
+    try contextualAssembler.insertKeys(["ㄐㄧㄚˇ", "ㄧˇ"])
+    let contextualPaths = contextualAssembler.topPaths(limit: 8)
+    #expect(contextualPaths.contains { $0.text == "甲丙" })
+  }
+
+  @Test("hasDictionaryPath 能分辨辭典路徑是否存在")
+  func dictionaryPathPresence() throws {
+    let lexicon = StubLexicon(grams: [
+      unigram("ㄉㄧㄢˋ", "電", -3),
+      unigram("ㄋㄠˇ", "腦", -3),
+      multiGram(["ㄉㄧㄢˋ", "ㄋㄠˇ"], "電腦", -5),
+    ])
+    let assembler = lexicon.assembler()
+    try assembler.insertKeys(["ㄉㄧㄢˋ", "ㄋㄠˇ"])
+    #expect(assembler.hasDictionaryPath(matching: "電腦"))
+    #expect(assembler.hasDictionaryPath(matching: "店腦") == false)
+    #expect(assembler.hasDictionaryPath(matching: "電腦子") == false)
+  }
+
+  @Test("topPaths 不改動已定案的組句")
+  func topPathsDoesNotMutateAssembledSentence() throws {
+    let lexicon = StubLexicon(grams: [
+      unigram("ㄅㄚ", "八", -3),
+      unigram("ㄅㄚ", "巴", -5),
+    ])
+    let assembler = lexicon.assembler()
+    try assembler.insertKeys(["ㄅㄚ", "ㄅㄚ"])
+    _ = assembler.assembleWithScore()
+    let sentence = assembler.assembledSentence
+    _ = assembler.topPaths(limit: 8)
+    #expect(assembler.assembledSentence == sentence)
+  }
+
   @Test("節點格的幅節長度上限會被 Cartesian 預算壓低")
   func cartesianBudgetShrinksSegLength() throws {
     let keys = (0 ..< 12).map { "ㄅ\($0)" }

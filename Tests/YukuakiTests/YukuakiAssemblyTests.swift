@@ -149,6 +149,36 @@ struct YukuakiAssemblyTests {
     }
   }
 
+  @Test("同分同音詞條維持供給端次序，與 Homa 之穩定排序一致")
+  func equalScoreGramsPreserveProviderOrder() throws {
+    let firstLa = StubLexicon(grams: [
+      unigram("ㄌㄚ", "拉", -5.169),
+      unigram("ㄌㄚ", "啦", -5.169),
+    ]).assembler()
+    try firstLa.insertKeys(["ㄌㄚ"])
+    #expect(firstLa.assembledText == "拉")
+
+    let firstLaParticle = StubLexicon(grams: [
+      unigram("ㄌㄚ", "啦", -5.169),
+      unigram("ㄌㄚ", "拉", -5.169),
+    ]).assembler()
+    try firstLaParticle.insertKeys(["ㄌㄚ"])
+    #expect(firstLaParticle.assembledText == "啦")
+  }
+
+  @Test("topPaths 保留同節點多個無關單元圖（K-best 與 Homa 一致）")
+  func topPathsKeepsMultipleIrrelevantUnigrams() throws {
+    let chars = ["甲", "乙", "丙", "丁", "戊", "己", "庚", "辛", "壬", "癸"]
+    let lexicon = StubLexicon(grams: chars.enumerated().map { index, char in
+      unigram("ㄅㄚ", char, -Double(index + 1))
+    })
+    let assembler = lexicon.assembler()
+    try assembler.insertKeys(["ㄅㄚ"])
+    let paths = assembler.topPaths(limit: 8)
+    #expect(paths.first?.text == "甲")
+    #expect(paths.map(\.text) == Array(chars.prefix(8)))
+  }
+
   @Test("topPaths 會給出多條候選路徑")
   func topPathsReturnsAlternatives() throws {
     let lexicon = StubLexicon(grams: [
@@ -334,6 +364,35 @@ struct YukuakiAssemblyTests {
     let assembler = lexicon.assembler()
     try assembler.insertKeys(["ㄐㄧㄚˇ", "ㄧˇ", "ㄅㄧㄥˇ"])
     #expect(assembler.assembledText == "甲乙丙")
+  }
+
+  @Test("逐鍵插入時，重複讀音節點不會誤用前一位置的前文過濾索引")
+  func incrementalInsertKeepsPerNodePlanCache() throws {
+    let lexicon = StubLexicon(grams: [
+      unigram("ㄅㄚ", "八", -3),
+      unigram("ㄅㄚ", "巴", -5),
+      multiGram(["ㄅㄚ"], "巴", -2, previous: "八"),
+    ])
+    let assembler = lexicon.assembler()
+    try assembler.insertKey("ㄅㄚ")
+    try assembler.insertKey("ㄅㄚ")
+    let outcome = assembler.assembleWithScore()
+    #expect(outcome.path.joinedSentence == "八巴")
+    #expect(outcome.score == -5)
+  }
+
+  @Test("一次 insertKeys 的前文過濾與 Homa 同序")
+  func singleShotInsertFiltersContextByTokenOrder() throws {
+    let lexicon = StubLexicon(grams: [
+      unigram("ㄅㄚ", "八", -3),
+      unigram("ㄅㄚ", "巴", -5),
+      multiGram(["ㄅㄚ"], "巴", -2, previous: "八"),
+    ])
+    let assembler = lexicon.assembler()
+    try assembler.insertKeys(["ㄅㄚ", "ㄅㄚ"])
+    let outcome = assembler.assembleWithScore()
+    #expect(outcome.path.joinedSentence == "八巴")
+    #expect(outcome.score == -5)
   }
 
   @Test("候選索引快取不改變重複組句的結果")

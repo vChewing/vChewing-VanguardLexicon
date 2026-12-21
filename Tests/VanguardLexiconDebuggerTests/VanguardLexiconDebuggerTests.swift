@@ -337,6 +337,32 @@ struct VanguardTextMapReaderTests {
     #expect(reader.grams(forKeys: ["ㄅㄛ"]).isEmpty)
   }
 
+  @Test("倚天中文 DOS 字序單字可選併入，權重 -9.5 且不去重")
+  func etenDosSupplement() throws {
+    let fixture = """
+    #PRAGMA:VANGUARD_HOMA_LEXICON_HEADER
+    VERSION\t2.0
+    TYPE\tTYPING
+    READING_SEPARATOR\t-
+    KEY_COUNT\t1
+    #PRAGMA:VANGUARD_HOMA_LEXICON_VALUES
+    @-5\t我\t我
+    #PRAGMA:VANGUARD_HOMA_LEXICON_KEY_LINE_MAP
+    ㄨㄛˇ\t0\t1
+    """
+    let url = try Fixture.write(fixture, name: "eten-dos")
+    defer { try? FileManager.default.removeItem(at: url) }
+    let off = try VanguardTextMapReader(url: url, locale: .cht)
+    #expect(off.grams(forKeys: ["ㄨㄛˇ"]).map(\.current) == ["我"])
+    #expect(!off.hasGrams(forKeys: ["ㄅㄛ"]))
+    let on = try VanguardTextMapReader(url: url, locale: .cht, isETenDOSEnabled: true)
+    let grams = on.grams(forKeys: ["ㄨㄛˇ"])
+    #expect(grams.map(\.current) == ["我", "我", "婐", "捰"])
+    #expect(grams.map(\.probability) == [-5, -9.5, -9.5, -9.5])
+    #expect(on.hasGrams(forKeys: ["ㄅㄛ"]))
+    #expect(on.grams(forKeys: ["ㄅㄛ"]).allSatisfy { $0.probability == -9.5 })
+  }
+
   @Test("跳脫字元會被還原")
   func decodesEscapes() throws {
     let url = try Fixture.write(Fixture.escaped, name: "escaped")

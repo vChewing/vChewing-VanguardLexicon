@@ -15,7 +15,9 @@ extension Yukuaki {
 
     public init(keyArray4Query: [String], grams: [Yukuaki.Gram]) {
       self.keyArray4Query = keyArray4Query
-      self.grams = Self.sortGrams(Self.seedingFallbackUnigram(in: grams))
+      // 與 Homa 一致：先排序再由 `seedingFallbackUnigram` 把保險單元圖置於首條；
+      // 若反序（先補再排）會把保險單元圖因低分排到尾端，與 Homa 的 `gramOrder` 不一致。
+      self.grams = Self.seedingFallbackUnigram(in: Self.sortGrams(grams))
       self.currentGramIndex = 0
     }
 
@@ -93,17 +95,17 @@ extension Yukuaki {
     }
 
     /// gram 的優先度比較函式。
+    ///
+    /// 與 Homa 之 `Assembler.sortGram` 一致：同分同音時不比較詞值，交由穩定排序維持
+    /// 供給端次序（辭典檔次序即語義），避免兩個引擎在同分路徑上選出不同字。
     public static func sortGram(_ lhs: Yukuaki.Gram, _ rhs: Yukuaki.Gram) -> Bool {
       if lhs.keyArray.count != rhs.keyArray.count { return lhs.keyArray.count > rhs.keyArray.count }
       if lhs.probability != rhs.probability { return lhs.probability > rhs.probability }
       if lhs.keyArray != rhs.keyArray { return lhs.keyArray.lexicographicallyPrecedes(rhs.keyArray) }
-      if lhs.previous != rhs.previous {
+      if (lhs.previous ?? "") != (rhs.previous ?? "") {
         return (lhs.previous ?? "") < (rhs.previous ?? "")
       }
-      if lhs.anterior != rhs.anterior {
-        return (lhs.anterior ?? "") < (rhs.anterior ?? "")
-      }
-      return lhs.current < rhs.current
+      return (lhs.anterior ?? "") < (rhs.anterior ?? "")
     }
 
     /// 該節點內最合適的前文 gram（trigram 優先；bigram 需嚴格更高分才勝出）。

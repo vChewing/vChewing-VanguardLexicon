@@ -61,6 +61,8 @@ struct DebuggerOptions {
         self.locale = parsed
       case "--cns":
         self.isCNSEnabled = true
+      case "--no-eten-dos":
+        self.isETenDOSEnabled = false
       case "--separator":
         let raw = try nextValue()
         guard raw.count == 1, let character = raw.first else {
@@ -197,6 +199,9 @@ struct DebuggerOptions {
     --cns
         一併收 CNS／GBEX 之補充詞條（型別 7／11），對應產品之 CNS 模式。預設關閉：
         產品沒開 CNS 模式時，這些詞條不進候選池。
+    --no-eten-dos
+        不併入倚天中文 DOS 字序單字（各讀音 `-9.5`）。產品之
+        `enforceETenDOSCandidateSequence` 預設開啟，故本工具預設併入。
     --dumpKey <讀音鏈>
         傾印某個讀音（可為多音節，以分隔符相連）在詞庫內的全部詞條，
         然後結束。查詢結果只含 `--lang` 那一軌的詞條（與產品的 typing 查詢一致），
@@ -243,6 +248,7 @@ struct DebuggerOptions {
   var dumpKey: String?
   var locale: VanguardTextMapReader.Locale = .cht
   var isCNSEnabled = false
+  var isETenDOSEnabled = true
 
   var separator: Character?
   var topPathCount = 3
@@ -407,7 +413,9 @@ struct DebuggerRunner {
         config: Yukuaki.Config(maxSegLength: options.maxChunkLength)
       )
       do {
-        try assembler.insertKeys(resolved.chain.map { Yukuaki.PossibleKey.singleKey($0) })
+        for key in resolved.chain {
+          try assembler.insertKey(Yukuaki.PossibleKey.singleKey(key))
+        }
       } catch {
         throw DebuggerError.usage(error.localizedDescription)
       }
@@ -788,7 +796,8 @@ do {
   let reader = try VanguardTextMapReader(
     url: url,
     locale: options.locale,
-    isCNSEnabled: options.isCNSEnabled
+    isCNSEnabled: options.isCNSEnabled,
+    isETenDOSEnabled: options.isETenDOSEnabled
   )
   if let verifyPath = options.verifyPath {
     guard let corpusPath = options.corpusPath else {

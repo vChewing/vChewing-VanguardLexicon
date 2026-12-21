@@ -46,18 +46,20 @@ extension Yukuaki {
       keyCount: Int
     )
       -> (path: [Yukuaki.GramInPath], score: Double) {
-      var cache = [QueryKey: NodePlan]()
-      return run(segments: &segments, keyCount: keyCount, keys: nil, cache: &cache)
+      var cache = [NodeCacheKey: NodePlan]()
+      return run(segments: &segments, keyCount: keyCount, cache: &cache)
     }
 
     // MARK: Internal
 
-    /// 節點候選索引之快取鍵：實際送進辭典查詢的那段按鍵（含替代讀音）。
+    /// 節點候選索引之快取鍵：節點在格上的位置與幅節長度。
     ///
-    /// 不可只用「代表讀音」：同一段代表讀音在不同位置可能有不同的替代讀音集合，
-    /// 查出的元圖因此不同。整段按鍵才是查詢的身分。
-    struct QueryKey: Hashable {
-      let keys: ArraySlice<Yukuaki.PossibleKey>
+    /// 不可只用讀音陣列當鍵：Homa 的前文過濾隨落鍵先後而異，同一段讀音在不同
+    /// 位置（或同一位置重建後）可能有不同的節點元圖內容；以位置＋幅節長度為鍵，
+    /// 配合重建時清空快取，才不會把舊節點的索引誤套到新節點上。
+    struct NodeCacheKey: Hashable {
+      let position: Int
+      let segLength: Int
     }
 
     /// 一筆 DP 狀態：到達 `position` 時，前兩詞分別是 `previous` 與 `anterior`。
@@ -129,13 +131,11 @@ extension Yukuaki {
 
       init(
         fallbackOrder: Int32?,
-        topUnigramOrder: Int32?,
         unigramBaseline: Double?,
         unigramRefs: [UnigramRef],
         hasUnigram: Bool
       ) {
         self.fallbackOrder = fallbackOrder
-        self.topUnigramOrder = topUnigramOrder
         self.unigramBaseline = unigramBaseline
         self.unigramRefs = unigramRefs
         self.hasUnigram = hasUnigram
@@ -145,8 +145,7 @@ extension Yukuaki {
 
       /// 節點連一條單元圖都沒有時，各狀態共用的退路（元圖陣列之首條）。
       let fallbackOrder: Int32?
-      /// 陣列順序上的第一條單元圖之位置與機率；兩者同為 nil 即「本節點無單元圖」。
-      let topUnigramOrder: Int32?
+      /// 陣列順序上的第一條單元圖之機率；nil 即「本節點無單元圖」。
       let unigramBaseline: Double?
       var unigramRefs: [UnigramRef]
       let hasUnigram: Bool
@@ -188,14 +187,12 @@ extension Yukuaki {
     static func run(
       segments: inout [Int: Yukuaki.Segment],
       keyCount: Int,
-      keys: [Yukuaki.PossibleKey]?,
-      cache: inout [QueryKey: NodePlan]
+      cache: inout [NodeCacheKey: NodePlan]
     )
       -> (path: [Yukuaki.GramInPath], score: Double) {
       let paths = findPaths(
         segments: segments,
         keyCount: keyCount,
-        keys: keys,
         cache: &cache,
         limit: 1
       )
@@ -210,8 +207,7 @@ extension Yukuaki {
     static func findPaths(
       segments: [Int: Yukuaki.Segment],
       keyCount: Int,
-      keys: [Yukuaki.PossibleKey]?,
-      cache: inout [QueryKey: NodePlan],
+      cache: inout [NodeCacheKey: NodePlan],
       limit: Int
     )
       -> [SolvedPath] {
@@ -227,17 +223,13 @@ extension Yukuaki {
       var unigramPlans = [[Int: [ContextEntry]]](repeating: [:], count: keyCount + 1)
       for (position, segment) in segments where position <= keyCount {
         for (segLength, node) in segment {
-          let queryKey: QueryKey? = keys.flatMap { keys in
-            let upperbound = position + segLength
-            guard position >= 0, upperbound <= keys.count else { return nil }
-            return QueryKey(keys: keys[position ..< upperbound])
-          }
+          let cacheKey = NodeCacheKey(position: position, segLength: segLength)
           let plan: NodePlan
-          if let queryKey, let cached = cache[queryKey] {
+          if let cached = cache[cacheKey] {
             plan = cached
           } else {
             let built = buildPlan(for: node)
-            if let queryKey { cache[queryKey] = built }
+            cache[cacheKey] = built
             plan = built
           }
           plans[position][segLength] = plan
@@ -247,25 +239,43 @@ extension Yukuaki {
       if cache.count > 1_024 { cache.removeAll(keepingCapacity: true) }
 
       // 第二遍只走單元圖：文脈表至此已齊，故可以按「該詞值是否會被之後的 n-gram 引用」
-      // 取捨。單元圖為數不多，這一步與節點元圖總量脫鉤。
+      // 取捨。對 K-best 來說，互不相關的單元圖仍是不同的輸出路徑，不能只留最高分那條；
+      // 每個 (位置, 切段長度) 保留至多 width 條無關單元圖，K=1 時與 Homa 舊行為逐字相同。
       for position in plans.indices {
         for segLength in plans[position].keys {
           guard let plan = plans[position][segLength], plan.hasUnigram else { continue }
           var bestRelevant = [String: (order: Int32, current: String, score: Double)]()
-          var bestIrrelevant: (order: Int32, current: String, score: Double)?
+          var bestIrrelevantSingle: (order: Int32, current: String, score: Double)?
+          var bestIrrelevant = [String: UnigramRef]()
           for ref in plan.unigramRefs {
             if relevantTokens.contains(ContextToken(ref.current)) {
               if let existing = bestRelevant[ref.current], existing.score >= ref.probability { continue }
               bestRelevant[ref.current] = (ref.order, ref.current, ref.probability)
-            } else if ref.probability > (bestIrrelevant?.score ?? -.infinity) {
-              bestIrrelevant = (ref.order, ref.current, ref.probability)
+            } else if width == 1 {
+              if ref.probability > (bestIrrelevantSingle?.score ?? -.infinity) {
+                bestIrrelevantSingle = (ref.order, ref.current, ref.probability)
+              }
+            } else {
+              if let existing = bestIrrelevant[ref.current],
+                 existing.probability >= ref.probability { continue }
+              bestIrrelevant[ref.current] = ref
             }
           }
           var unigrams = bestRelevant.values
             .sorted { $0.current < $1.current }
             .map { ContextEntry(order: $0.order, score: $0.score) }
-          if let bestIrrelevant {
-            unigrams.append(ContextEntry(order: bestIrrelevant.order, score: bestIrrelevant.score))
+          if width == 1 {
+            if let bestIrrelevantSingle {
+              unigrams.append(ContextEntry(order: bestIrrelevantSingle.order, score: bestIrrelevantSingle.score))
+            }
+          } else {
+            let irrelevant = bestIrrelevant.values.sorted {
+              if $0.probability != $1.probability { return $0.probability > $1.probability }
+              return $0.order < $1.order
+            }
+            for ref in irrelevant.prefix(width) {
+              unigrams.append(ContextEntry(order: ref.order, score: ref.probability))
+            }
           }
           unigramPlans[position][segLength] = unigrams
         }
@@ -360,8 +370,8 @@ extension Yukuaki {
               ? Int32(node.currentGramIndex) : nil
             switch node.currentOverrideType {
             case .withSpecified:
-              // 舊制：取不到 `currentGram` 時退回 `topUnigramGram`；兩者皆無即無候選。
-              guard let order = currentOrder ?? plan.topUnigramOrder else { continue }
+              // 舊制：取不到 `currentGram` 即無候選。
+              guard let order = currentOrder else { continue }
               expand(
                 order: order,
                 score: node.overridingScore,
@@ -463,10 +473,10 @@ extension Yukuaki {
       return result
     }
 
-    /// 由 base 路徑產生局部鄰近候選：同節點替代單元圖、多字詞拆分、跨幅節整併。
+    /// 由 base 路徑產生局部鄰近候選：同節點其他單元圖／語境元圖、兩位置組合、
+    /// 對齊基準切段邊界的整併、多字詞拆分。
     ///
-    /// 與 Homa 的重排候選擴充同構：三類候選各分預算，於各位置之間輪流取用，
-    /// 避免句首眾多同音字吃光配額而令句尾替代字或整併切段永遠進不了候選池。
+    /// 與 Homa 的 `localRerankNeighbors` 同步：四類候選各分預算並在各位置之間輪流取用。
     static func localNeighborPaths(
       around base: SolvedPath,
       segments: [Int: Yukuaki.Segment],
@@ -478,60 +488,23 @@ extension Yukuaki {
         return []
       }
       var neighbors = [SolvedPath]()
-      var seen = Set<String>([base.text])
-      let baseSteps = base.steps
-      let baseGrams = base.grams
+      var seen = Set<String>()
+      let baseKey = rerankCandidateKey(base)
 
-      func validated(_ steps: [PathStep], _ grams: [Yukuaki.GramInPath]) -> SolvedPath? {
-        guard steps.count == grams.count, !steps.isEmpty else { return nil }
-        var expectedStart = 0
-        var total = 0.0
-        var previous: String?
-        var anterior: String?
-        for (step, gramInPath) in zip(steps, grams) {
-          guard step.position == expectedStart,
-                step.segLength > 0,
-                step.position + step.segLength <= keyCount,
-                let node = segments[step.position]?[step.segLength],
-                node.currentOverrideType == nil,
-                !node.isExplicitlyOverridden,
-                node.grams.indices.contains(Int(step.gramOrder))
-          else { return nil }
-          let gram = node.grams[Int(step.gramOrder)]
-          guard gram.current == gramInPath.value, gram.keyArray == gramInPath.keyArray else {
-            return nil
-          }
-          if gram.isUnigram {
-            total += gram.probability
-          } else {
-            let baseline = node.unigramScore
-            guard gram.probability > baseline else { return nil }
-            if gram.hasWildcardPrevious {
-              if let requiredAnterior = gram.anterior, !requiredAnterior.isEmpty,
-                 anterior != requiredAnterior { return nil }
-            } else {
-              guard let previous, !previous.isEmpty, gram.previous == previous else {
-                return nil
-              }
-              if let requiredAnterior = gram.anterior, !requiredAnterior.isEmpty,
-                 anterior != requiredAnterior { return nil }
-            }
-            total += gram.weightedScore(against: baseline)
-          }
-          expectedStart += step.segLength
-          anterior = previous
-          previous = gram.current
-        }
-        guard expectedStart == keyCount, total.isFinite else { return nil }
-        return SolvedPath(steps: steps, grams: grams, score: total)
-      }
-
-      func consider(_ steps: [PathStep], _ grams: [Yukuaki.GramInPath]) {
-        guard neighbors.count < budget,
-              let candidate = validated(steps, grams),
-              seen.insert(candidate.text).inserted
-        else { return }
+      @discardableResult
+      func consider(_ steps: [PathStep], _ grams: [Yukuaki.GramInPath]) -> Bool {
+        guard neighbors.count < budget else { return false }
+        guard steps != base.steps || grams != base.grams else { return false }
+        guard let candidate = validatedCandidatePath(
+          steps: steps,
+          grams: grams,
+          segments: segments,
+          keyCount: keyCount
+        ) else { return false }
+        let key = rerankCandidateKey(candidate)
+        guard key != baseKey, seen.insert(key).inserted else { return false }
         neighbors.append(candidate)
+        return true
       }
 
       func unigramOrders(of node: Yukuaki.Node) -> [Int] {
@@ -552,7 +525,7 @@ extension Yukuaki {
 
       // 多字詞拆分：每格保留多條 unigram 選項，各 step 輪流取用。
       var splitQueues = [[([PathStep], [Yukuaki.GramInPath])]]()
-      for (index, step) in baseSteps.enumerated() where step.segLength > 1 {
+      for (index, step) in base.steps.enumerated() where step.segLength > 1 {
         var options = [[(order: Int, gram: Yukuaki.Gram)]]()
         var possible = true
         for position in step.position ..< (step.position + step.segLength) {
@@ -583,8 +556,8 @@ extension Yukuaki {
             Yukuaki.GramInPath(gram: choice.gram, isExplicit: false)
           }
           return (
-            Array(baseSteps[..<index]) + replacementSteps + Array(baseSteps[(index + 1)...]),
-            Array(baseGrams[..<index]) + replacementGrams + Array(baseGrams[(index + 1)...])
+            Array(base.steps[..<index]) + replacementSteps + Array(base.steps[(index + 1)...]),
+            Array(base.grams[..<index]) + replacementGrams + Array(base.grams[(index + 1)...])
           )
         }
         var queue = [(steps: [PathStep], grams: [Yukuaki.GramInPath])]()
@@ -609,9 +582,7 @@ extension Yukuaki {
             let item = splitQueues[queueIndex][cursors[queueIndex]]
             cursors[queueIndex] += 1
             progressed = true
-            let before = neighbors.count
-            consider(item.0, item.1)
-            if neighbors.count > before { accepted += 1 }
+            if consider(item.0, item.1) { accepted += 1 }
           }
         }
       }
@@ -639,10 +610,10 @@ extension Yukuaki {
       var comboSeeds = [(index: Int, order: Int, gram: Yukuaki.Gram)]()
       var previousValue: String?
       var anteriorValue: String?
-      for (index, step) in baseSteps.enumerated() {
+      for (index, step) in base.steps.enumerated() {
         defer {
           anteriorValue = previousValue
-          previousValue = baseGrams[index].value
+          previousValue = base.grams[index].value
         }
         guard let node = segments[step.position]?[step.segLength] else { continue }
         var choices = [(order: Int, gram: Yukuaki.Gram)]()
@@ -661,8 +632,8 @@ extension Yukuaki {
         )
         var queue = [([PathStep], [Yukuaki.GramInPath])]()
         for choice in choices {
-          var steps = baseSteps
-          var grams = baseGrams
+          var steps = base.steps
+          var grams = base.grams
           steps[index] = .init(
             position: step.position, segLength: step.segLength, gramOrder: Int32(choice.order)
           )
@@ -687,9 +658,7 @@ extension Yukuaki {
             let item = substitutionQueues[queueIndex][cursors[queueIndex]]
             cursors[queueIndex] += 1
             progressed = true
-            let before = neighbors.count
-            consider(item.0, item.1)
-            if neighbors.count > before { accepted += 1 }
+            if consider(item.0, item.1) { accepted += 1 }
           }
         }
       }
@@ -708,19 +677,17 @@ extension Yukuaki {
         var accepted = 0
         outer: for i in seedArray.indices {
           for j in seedArray.indices where j > i {
-            var steps = baseSteps
-            var grams = baseGrams
+            var steps = base.steps
+            var grams = base.grams
             for seed in [seedArray[i], seedArray[j]] {
               guard steps.indices.contains(seed.index) else { continue }
-              let step = baseSteps[seed.index]
+              let step = base.steps[seed.index]
               steps[seed.index] = .init(
                 position: step.position, segLength: step.segLength, gramOrder: Int32(seed.order)
               )
               grams[seed.index] = .init(gram: seed.gram, isExplicit: false)
             }
-            let before = neighbors.count
-            consider(steps, grams)
-            if neighbors.count > before {
+            if consider(steps, grams) {
               accepted += 1
               if accepted >= comboBudget || neighbors.count >= budget { break outer }
             }
@@ -730,30 +697,30 @@ extension Yukuaki {
 
       // 以基準路徑的 step 邊界為界，將連續若干 step 換成同一座標上的一個節點（整併／替代切段）。
       var mergeQueues = [[([PathStep], [Yukuaki.GramInPath])]]()
-      for startIndex in baseSteps.indices {
-        let startPosition = baseSteps[startIndex].position
-        guard let segment = segments[startPosition] else { continue }
+      for startIndex in base.steps.indices {
+        let startPosition = base.steps[startIndex].position
+        guard let rawSegment = segments[startPosition] else { continue }
+        let segment = rawSegment.sorted { $0.key < $1.key }
         var queue = [([PathStep], [Yukuaki.GramInPath])]()
-        for segLength in segment.keys.sorted() {
-          guard let node = segment[segLength] else { continue }
+        for (segLength, node) in segment {
           let endPosition = startPosition + segLength
           guard endPosition <= keyCount else { continue }
           let endIndex: Int
-          if let found = baseSteps.firstIndex(where: { $0.position == endPosition }) {
+          if let found = base.steps.firstIndex(where: { $0.position == endPosition }) {
             endIndex = found
           } else if endPosition == keyCount {
-            endIndex = baseSteps.count
+            endIndex = base.steps.count
           } else {
             continue
           }
           guard endIndex > startIndex else { continue }
-          let prefixSteps = Array(baseSteps[..<startIndex])
-          let suffixSteps = Array(baseSteps[endIndex...])
-          let prefixGrams = Array(baseGrams[..<startIndex])
-          let suffixGrams = Array(baseGrams[endIndex...])
+          let prefixSteps = Array(base.steps[..<startIndex])
+          let suffixSteps = Array(base.steps[endIndex...])
+          let prefixGrams = Array(base.grams[..<startIndex])
+          let suffixGrams = Array(base.grams[endIndex...])
           for order in unigramOrders(of: node) {
-            if endIndex == startIndex + 1, order == Int(baseSteps[startIndex].gramOrder),
-               segLength == baseSteps[startIndex].segLength { continue }
+            if endIndex == startIndex + 1, order == Int(base.steps[startIndex].gramOrder),
+               segLength == base.steps[startIndex].segLength { continue }
             let steps = prefixSteps + [
               PathStep(position: startPosition, segLength: segLength, gramOrder: Int32(order)),
             ] + suffixSteps
@@ -776,14 +743,125 @@ extension Yukuaki {
             let item = mergeQueues[queueIndex][cursors[queueIndex]]
             cursors[queueIndex] += 1
             progressed = true
-            let before = neighbors.count
-            consider(item.0, item.1)
-            if neighbors.count > before { accepted += 1 }
+            if consider(item.0, item.1) { accepted += 1 }
           }
         }
       }
 
       return neighbors
+    }
+
+    /// 依 Homa 正式計分規則計算單步分數；context 不符或覆寫狀態不符即回 `nil`。
+    static func rerankScore(
+      for node: Yukuaki.Node,
+      order: Int,
+      previous: String?,
+      anterior: String?
+    )
+      -> Double? {
+      guard node.grams.indices.contains(order) else { return nil }
+      let gram = node.grams[order]
+      switch node.currentOverrideType {
+      case .withSpecified:
+        guard order == node.currentGramIndex else { return nil }
+        return node.overridingScore
+      case .withTopGramScore:
+        let currentOrder = node.grams.indices.contains(node.currentGramIndex)
+          ? node.currentGramIndex : 0
+        guard order == currentOrder else { return nil }
+        return node.grams.first(where: \.isUnigram)?.probability ?? gram.probability
+      case nil:
+        break
+      }
+      if gram.isUnigram { return gram.probability }
+      guard let baseline = node.grams.first(where: \.isUnigram)?.probability,
+            gram.probability > baseline,
+            rerankContextMatches(gram, previous: previous, anterior: anterior)
+      else { return nil }
+      return gram.weightedScore(against: baseline)
+    }
+
+    static func rerankContextMatches(
+      _ gram: Yukuaki.Gram,
+      previous: String?,
+      anterior: String?
+    )
+      -> Bool {
+      if gram.hasWildcardPrevious {
+        guard let requiredAnterior = gram.anterior, !requiredAnterior.isEmpty else { return true }
+        return anterior == requiredAnterior
+      }
+      guard let previous, !previous.isEmpty, gram.previous == previous else { return false }
+      if let requiredAnterior = gram.anterior, !requiredAnterior.isEmpty {
+        return anterior == requiredAnterior
+      }
+      return true
+    }
+
+    /// 以 Homa 正式計分規則重算整條路徑分數；座標、來源、explicit 不合格即回 `nil`。
+    static func computedRerankScore(
+      steps: [PathStep],
+      grams: [Yukuaki.GramInPath],
+      segments: [Int: Yukuaki.Segment],
+      keyCount: Int
+    )
+      -> Double? {
+      guard !steps.isEmpty, steps.count == grams.count, keyCount > 0 else { return nil }
+      var expectedStart = 0
+      var total = 0.0
+      var previousValue: String?
+      var anteriorValue: String?
+      for (step, gram) in zip(steps, grams) {
+        guard step.position == expectedStart,
+              step.segLength > 0,
+              step.position + step.segLength <= keyCount,
+              let node = segments[step.position]?[step.segLength],
+              node.grams.indices.contains(Int(step.gramOrder))
+        else { return nil }
+        let addressed = node.grams[Int(step.gramOrder)]
+        guard addressed.keyArray == gram.keyArray,
+              addressed.current == gram.value,
+              let score = rerankScore(
+                for: node,
+                order: Int(step.gramOrder),
+                previous: previousValue,
+                anterior: anteriorValue
+              ),
+              score.isFinite
+        else { return nil }
+        total += score
+        expectedStart += step.segLength
+        anteriorValue = previousValue
+        previousValue = gram.value
+      }
+      guard expectedStart == keyCount, total.isFinite else { return nil }
+      for (step, gram) in zip(steps, grams) {
+        guard let node = segments[step.position]?[step.segLength] else { return nil }
+        if node.isExplicitlyOverridden || gram.isExplicit { return nil }
+      }
+      return total
+    }
+
+    static func validatedCandidatePath(
+      steps: [PathStep],
+      grams: [Yukuaki.GramInPath],
+      segments: [Int: Yukuaki.Segment],
+      keyCount: Int
+    )
+      -> SolvedPath? {
+      guard let score = computedRerankScore(
+        steps: steps,
+        grams: grams,
+        segments: segments,
+        keyCount: keyCount
+      ) else { return nil }
+      return SolvedPath(steps: steps, grams: grams, score: score)
+    }
+
+    static func rerankCandidateKey(_ path: SolvedPath) -> String {
+      let readings = path.grams.map { $0.keyArray.joined(separator: "-") }
+        .joined(separator: "|")
+      return path.text + "\u{0}" + readings
     }
 
     /// 替節點編一份候選索引。只掃一遍元圖陣列。
@@ -801,7 +879,6 @@ extension Yukuaki {
       guard !node.grams.isEmpty else {
         return NodePlan(
           fallbackOrder: nil,
-          topUnigramOrder: nil,
           unigramBaseline: nil,
           unigramRefs: [],
           hasUnigram: false
@@ -809,7 +886,6 @@ extension Yukuaki {
       }
       let baseline = node.topUnigramGram?.probability
       let baselineScore = baseline ?? -.infinity
-      var topUnigramOrder: Int32?
       var unigramRefs = [UnigramRef]()
       var hasUnigram = false
       var bigrams = [ContextToken: [ContextEntry]]()
@@ -853,7 +929,6 @@ extension Yukuaki {
           }
           continue
         }
-        if topUnigramOrder == nil { topUnigramOrder = Int32(order) }
         hasUnigram = true
         unigramRefs.append(
           UnigramRef(order: Int32(order), current: gram.current, probability: gram.probability)
@@ -861,7 +936,6 @@ extension Yukuaki {
       }
       let plan = NodePlan(
         fallbackOrder: hasUnigram ? nil : 0,
-        topUnigramOrder: topUnigramOrder,
         unigramBaseline: baseline,
         unigramRefs: unigramRefs,
         hasUnigram: hasUnigram
@@ -919,7 +993,6 @@ extension Yukuaki.Assembler {
     let outcome = Yukuaki.PathFinder.run(
       segments: &segments,
       keyCount: keys.count,
-      keys: keys,
       cache: &pathFinderPlanCache
     )
     return (outcome.path, outcome.score)

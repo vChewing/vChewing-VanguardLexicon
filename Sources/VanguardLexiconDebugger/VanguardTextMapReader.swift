@@ -22,13 +22,24 @@ import Yukuaki
 ///      畸形並報錯——先鋒語料庫只產 v2.0 的四種行型別，寬收只會讓手改壞的檔案蒙混過關。
 ///   2. **半形變體**：產品會為 `_punct` 之鍵補上半形變體詞條，本類別不做——那些鍵是
 ///      標點與特殊符号，不參與本工具驗證的讀音鏈組句。
+///
+///   另：產品在 `enforceETenDOSCandidateSequence`（預設開啟）時會以權重 `-9.5`
+///   補入倚天中文 DOS 字序單字；本類別的 `isETenDOSEnabled` 控制是否比照補入，
+///   驗證器預設關閉以維持測資原貌，CLI 入口預設開啟以代表產品候選池。
 final class VanguardTextMapReader {
   // MARK: Lifecycle
 
-  init(url: URL, locale: Locale = .cht, isCNSEnabled: Bool = false) throws {
+  init(
+    url: URL,
+    locale: Locale = .cht,
+    isCNSEnabled: Bool = false,
+    isETenDOSEnabled: Bool = false
+  )
+    throws {
     self.url = url
     self.locale = locale
     self.isCNSEnabled = isCNSEnabled
+    self.isETenDOSEnabled = isETenDOSEnabled
     let text = try String(contentsOf: url, encoding: .utf8)
     var lines = text.components(separatedBy: "\n")
     while let last = lines.last, last.isEmpty { lines.removeLast() }
@@ -129,6 +140,9 @@ final class VanguardTextMapReader {
   /// 產品端之 `cns`（型別 7）與 `gbex`（型別 11）是獨立於原廠核心之外的補充供給，
   /// 只在 CNS 模式開啟時才併入候選池。預設關閉。
   let isCNSEnabled: Bool
+  /// 是否併入倚天中文 DOS 字序單字元圖（權重 `-9.5`），對應產品之
+  /// `enforceETenDOSCandidateSequence`（預設開啟，CLI 入口預設併入）。
+  let isETenDOSEnabled: Bool
   let readingSeparator: String
   let norm: Double?
   let hasContextualEntries: Bool
@@ -146,11 +160,13 @@ final class VanguardTextMapReader {
   func grams(forKeys keys: [String]) -> [Yukuaki.Gram] {
     let cacheKey = keys.joined(separator: readingSeparator)
     if let cached = gramCache[cacheKey] { return cached }
-    guard let range = keyTable[cacheKey] else {
-      gramCache[cacheKey] = []
-      return []
+    var grams = [Yukuaki.Gram]()
+    if let range = keyTable[cacheKey] {
+      grams = decode(range, keys: keys, locale: locale)
     }
-    let grams = decode(range, keys: keys, locale: locale)
+    if isETenDOSEnabled, keys.count == 1 {
+      grams += etenDOSGrams(for: keys)
+    }
     gramCache[cacheKey] = grams
     return grams
   }
@@ -171,7 +187,9 @@ final class VanguardTextMapReader {
 
   /// 某組讀音是否至少有一條詞條。
   func hasGrams(forKeys keys: [String]) -> Bool {
-    keyTable[keys.joined(separator: readingSeparator)] != nil
+    if keyTable[keys.joined(separator: readingSeparator)] != nil { return true }
+    guard isETenDOSEnabled, keys.count == 1 else { return false }
+    return ETenDOSPlainBopomofo.shared.hasValues(for: keys[0])
   }
 
   // MARK: Private
@@ -195,6 +213,21 @@ final class VanguardTextMapReader {
   private let keyTable: [String: (start: Int, count: Int)]
   private let defaultProbs: [Int: Double]
   private var gramCache = [String: [Yukuaki.Gram]]()
+
+  /// 倚天中文 DOS 字序供應：每字權重 `-9.5`，次序與產品端完全一致。
+  private func etenDOSGrams(for keys: [String]) -> [Yukuaki.Gram] {
+    guard let key = keys.first else { return [] }
+    let values: [String] = switch locale {
+    case .cht: ETenDOSPlainBopomofo.shared.values(for: key, isCHS: false)
+    case .chs: ETenDOSPlainBopomofo.shared.values(for: key, isCHS: true)
+    case .both:
+      ETenDOSPlainBopomofo.shared.values(for: key, isCHS: false)
+        + ETenDOSPlainBopomofo.shared.values(for: key, isCHS: true)
+    }
+    return values.map {
+      Yukuaki.Gram(keyArray: keys, current: $0, probability: -9.5)
+    }
+  }
 
   private func decode(
     _ range: (start: Int, count: Int),

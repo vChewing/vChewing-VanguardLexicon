@@ -75,6 +75,7 @@ extension Yukuaki {
       segments.removeAll()
       gramQueryCache.removeAll()
       pathFinderPlanCache.removeAll()
+      contextWordTokens.removeAll()
       config.clear()
     }
 
@@ -102,6 +103,39 @@ extension Yukuaki {
     /// 以讀音字串餵入並重新組句。
     public func insertKeys(_ possibleKeys: [String]) throws {
       try insertKeys(possibleKeys.map { Yukuaki.PossibleKey.singleKey($0) })
+    }
+
+    /// 追加單一讀音鍵，對應輸入法逐音節落鍵的增量語義。
+    ///
+    /// 與 `insertKeys([...])` 一次填入不同：既有節點保留其落成時的前文過濾結果，
+    /// 只有新出現的節點以當下已累積的候選詞集合過濾，與 Homa 的 `insertKey`／
+    /// `assignNodes(.fillVacancies)` 同步。
+    public func insertKey(_ key: Yukuaki.PossibleKey) throws {
+      guard key.isValid else { throw Yukuaki.Exception.givenKeyIsEmpty }
+      guard isKeyAvailable(key) else { throw Yukuaki.Exception.givenKeyHasNoResults(key.allValues) }
+      let backup = (
+        keys: keys,
+        segments: segments,
+        sentence: config.assembledSentence,
+        tokens: contextWordTokens
+      )
+      let cursor = keys.count
+      keys.append(key)
+      do {
+        try assignNodesIncrementally(oldCursor: cursor)
+        config.assembledSentence = assemble()
+      } catch {
+        keys = backup.keys
+        segments = backup.segments
+        config.assembledSentence = backup.sentence
+        contextWordTokens = backup.tokens
+        throw error
+      }
+    }
+
+    /// 追加單一讀音字串。
+    public func insertKey(_ key: String) throws {
+      try insertKey(Yukuaki.PossibleKey.singleKey(key))
     }
 
     /// 重建整個節點格。
@@ -163,34 +197,13 @@ extension Yukuaki {
       return reachable[keyCount][target.count]
     }
 
-    /// 以 per-state top-K 取得最靠前的若干條候選路徑。    /// 以 per-state top-K 取得最靠前的若干條候選路徑。
-    /// - Note: 與 `PathFinder.run` 共用同一套展開規則；第一條必定等於 `assemble()`。
-    public func topPaths(limit: Int = 8) -> [CandidatePath] {
-      guard !segments.isEmpty, !keys.isEmpty else { return [] }
-      let width = max(1, limit)
-      let paths = Yukuaki.PathFinder.findPaths(
-        segments: segments,
-        keyCount: keys.count,
-        keys: keys,
-        cache: &pathFinderPlanCache,
-        limit: width
-      )
-      let expanded = Self.expandedPaths(
-        from: paths,
-        segments: segments,
-        keyCount: keys.count,
-        limit: width
-      )
-      return expanded.map { CandidatePath(grams: $0.grams, score: $0.score) }
-    }
-
     // MARK: Internal
 
     /// 依節點讀音陣列快取的組句候選索引。
     ///
     /// 只取決於節點的元圖內容；同一份辭典下同一個讀音陣列的候選索引不會變，
     /// 故可跨多次組句重用。`clear()` 時隨 `gramQueryCache` 一併清空。
-    internal var pathFinderPlanCache = [Yukuaki.PathFinder.QueryKey: Yukuaki.PathFinder.NodePlan]()
+    internal var pathFinderPlanCache = [Yukuaki.PathFinder.NodeCacheKey: Yukuaki.PathFinder.NodePlan]()
 
     // MARK: Private
 
@@ -203,97 +216,8 @@ extension Yukuaki {
     private let gramQuerier: Yukuaki.GramQuerier
     private let gramAvailabilityChecker: Yukuaki.GramAvailabilityChecker?
     private var gramQueryCache = [QueryCacheKey: [Yukuaki.Gram]]()
-
-    /// 在 DP 路徑之外補入局部鄰近候選，再按分數取前 `limit` 條；首條恆為 DP 首選。
-    private static func expandedPaths(
-      from paths: [Yukuaki.PathFinder.SolvedPath],
-      segments: [Int: Yukuaki.Segment],
-      keyCount: Int,
-      limit: Int
-    )
-      -> [Yukuaki.PathFinder.SolvedPath] {
-      guard limit > 1, let baseline = paths.first else { return paths }
-      var candidates = paths
-      var seen = Set(paths.map(\.text))
-      let neighborBudget = max(limit * 8, 64)
-      let bases = Array(paths.prefix(4))
-      let perBase = max(1, neighborBudget / max(bases.count, 1))
-      for base in bases {
-        for neighbor in Yukuaki.PathFinder.localNeighborPaths(
-          around: base,
-          segments: segments,
-          keyCount: keyCount,
-          budget: perBase
-        ) where seen.insert(neighbor.text).inserted {
-          candidates.append(neighbor)
-        }
-      }
-      let rest = candidates.dropFirst().sorted { lhs, rhs in
-        if lhs.score != rhs.score { return lhs.score > rhs.score }
-        if lhs.text != rhs.text { return lhs.text < rhs.text }
-        return lhs.steps.count < rhs.steps.count
-      }
-      if limit <= 8 { return [baseline] + Array(rest.prefix(limit - 1)) }
-      var primary = [Yukuaki.PathFinder.SolvedPath]()
-      var deferred = [Yukuaki.PathFinder.SolvedPath]()
-      var lastGroupScore = baseline.score
-      for candidate in rest {
-        if abs(candidate.score - lastGroupScore) <= 1e-12 {
-          deferred.append(candidate)
-        } else {
-          lastGroupScore = candidate.score
-          primary.append(candidate)
-        }
-      }
-      var groups = [String: [Yukuaki.PathFinder.SolvedPath]]()
-      var groupOrder = [String]()
-      for candidate in primary + deferred {
-        let key = Self.expandedPathDiversityKey(candidate, baseline: baseline)
-        if groups[key] == nil { groupOrder.append(key) }
-        groups[key, default: []].append(candidate)
-      }
-      var selected = [Yukuaki.PathFinder.SolvedPath]()
-      var round = 0
-      var progressed = true
-      while selected.count < limit - 1, progressed {
-        progressed = false
-        for key in groupOrder {
-          guard selected.count < limit - 1 else { break }
-          guard let group = groups[key], round < group.count else { continue }
-          selected.append(group[round])
-          progressed = true
-        }
-        round += 1
-      }
-      return [baseline] + selected
-    }
-
-    /// 候選相對 baseline 的改動特徵：同切段取被改動位置的詞值，異切段取切段鍵。
-    private static func expandedPathDiversityKey(
-      _ path: Yukuaki.PathFinder.SolvedPath,
-      baseline: Yukuaki.PathFinder.SolvedPath
-    )
-      -> String {
-      let sameSegmentation = path.steps.count == baseline.steps.count
-        && zip(path.steps, baseline.steps).allSatisfy {
-          $0.position == $1.position && $0.segLength == $1.segLength
-        }
-      guard sameSegmentation else {
-        let key = path.steps.map { "\($0.position):\($0.segLength)" }.joined(separator: ",")
-        return "seg:\(key)"
-      }
-      var changed = [String]()
-      for index in path.grams.indices {
-        let pathGram = path.grams[index]
-        let baselineGram = baseline.grams[index]
-        guard pathGram.value != baselineGram.value
-          || pathGram.keyArray != baselineGram.keyArray
-        else { continue }
-        changed.append("\(path.steps[index].position):\(path.steps[index].segLength)")
-      }
-      if changed.isEmpty { return "same" }
-      return "pos:" + changed.joined(separator: "|")
-    }
+    /// 前文過濾用之候選詞 token 集合（與 Homa `contextWordTokens` 同步）。
+    private var contextWordTokens = Set<Yukuaki.PathFinder.ContextToken>()
 
     /// 依 Cartesian 展開量決定實際可用的幅節上限。
     private static func effectiveMaxSegLength(keys: [Yukuaki.PossibleKey], maxSegLength: Int) -> Int {
@@ -322,32 +246,99 @@ extension Yukuaki {
       return !queryGrams([key]).isEmpty
     }
 
+    /// 追加單鍵時的增量節點收治（對應 Homa `assignNodes(.fillVacancies)`，僅追加）。
+    private func assignNodesIncrementally(oldCursor: Int) throws {
+      let lowerbound = Swift.max(0, oldCursor - config.maxSegLength)
+      let upperbound = Swift.min(oldCursor + config.maxSegLength, keys.count)
+      let rangeOfPositions = lowerbound ..< upperbound
+      var maxSegLength = config.maxSegLength
+      if maxSegLength > 4 {
+        var product = 1
+        var budgetExceeded = false
+        for position in rangeOfPositions {
+          guard keys.indices.contains(position) else { continue }
+          let count = keys[position].count
+          guard count > 1 else { continue }
+          if product > Self.cartesianBudgetLimit / count {
+            budgetExceeded = true
+            break
+          }
+          product *= count
+        }
+        if budgetExceeded { maxSegLength = 4 }
+      }
+      var nodesChanged = false
+      for position in rangeOfPositions {
+        let rangeOfLengths = 1 ... Swift.min(maxSegLength, rangeOfPositions.upperBound - position)
+        for theLength in rangeOfLengths {
+          guard position + theLength <= keys.count, position >= 0 else { continue }
+          let keySlice = Array(keys[position ..< (position + theLength)])
+          let grams = queryGrams(keySlice, filter: contextWordTokens)
+          for gram in grams {
+            contextWordTokens.insert(.init(gram.current))
+          }
+          // 既有節點維持落成時的內容；僅新出現的節點以此時的過濾結果收治。
+          if segments[position]?[theLength] != nil { continue }
+          guard !grams.isEmpty else { continue }
+          let node = Yukuaki.Node(keyArray4Query: keySlice.representativeKeys, grams: grams)
+          segments[position, default: [:]][theLength] = node
+          nodesChanged = true
+        }
+      }
+      guard nodesChanged else { throw Yukuaki.Exception.noNodesAssigned }
+    }
+
     /// 向辭典查詢 gram，並帶去重與快取。
-    private func queryGrams(_ keys: [Yukuaki.PossibleKey]) -> [Yukuaki.Gram] {
+    ///
+    /// 帶 `filter` 時比照 Homa 的「前文過濾」：剔除 `previous` 不可能被選為前驗詞的
+    /// 帶前文元圖；萬用符與無前文者保留。過濾結果取決於當下累積的候選詞集合，故不進快取。
+    private func queryGrams(
+      _ keys: [Yukuaki.PossibleKey],
+      filter: Set<Yukuaki.PathFinder.ContextToken>? = nil
+    )
+      -> [Yukuaki.Gram] {
       let cacheKey = QueryCacheKey(keys: keys)
-      if let cached = gramQueryCache[cacheKey] { return cached }
-      // 去重：同（讀音鍵, 詞值, 前文鏈）只留機率最高者——與引擎側 `consolidate` 同身分規則。
-      // 舊制以 `Set<Gram>` 去重，而 `Gram` 之 `Hashable` 含 `probability`，故只砍「完全相同」的
-      // 兩筆；同值不同分（如某字同時有 `@` 列與 `>7` 列）會並存進節點。
-      var result = gramQuerier(keys).consolidated()
-      result.sort(by: Yukuaki.Node.sortGram)
-      if gramQueryCache.count >= Self.maxCachedQueries { gramQueryCache.removeAll(keepingCapacity: true) }
-      gramQueryCache[cacheKey] = result
+      if filter == nil, let cached = gramQueryCache[cacheKey] { return cached }
+      var raw = gramQuerier(keys)
+      if let filter {
+        raw.removeAll { gram in
+          guard let previous = gram.previous else { return false }
+          if gram.hasWildcardPrevious { return false }
+          return !filter.contains(.init(previous))
+        }
+      }
+      // 與 Homa 之 `queryGrams` 同序：先以穩定排序排定元圖，再就地去重
+      // （同讀音鍵、詞值、前文鏈只留排序在前者，即機率最高者）。
+      let result = raw.sorted(by: Yukuaki.Node.sortGram).consolidated()
+      if filter == nil {
+        if gramQueryCache.count >= Self.maxCachedQueries {
+          gramQueryCache.removeAll(keepingCapacity: true)
+        }
+        gramQueryCache[cacheKey] = result
+      }
       return result
     }
 
     /// 建立整個節點格。
     private func assignNodes() throws {
       segments.removeAll()
+      pathFinderPlanCache.removeAll()
       guard !keys.isEmpty else { throw Yukuaki.Exception.assemblerIsEmpty }
       let effectiveMaxSegLength = Self.effectiveMaxSegLength(keys: keys, maxSegLength: config.maxSegLength)
       var nodeCount = 0
+      // 與 Homa 的 `assignNodes` 同步：由左至右、由短至長查詢節點，並以當下已見的
+      // 詞值集合過濾「前文不可能成立」的帶前文元圖（Homa 的 context filter）。
+      // 這會影響 DP 的文脈狀態分桶，進而影響 K-best 候選池；CLI 必須對齊同一批候選。
+      contextWordTokens.removeAll()
       for position in 0 ..< keys.count {
         let upperbound = min(keys.count, position + effectiveMaxSegLength)
         guard upperbound > position else { continue }
         for length in 1 ... (upperbound - position) {
           let keySlice = Array(keys[position ..< (position + length)])
-          let grams = queryGrams(keySlice)
+          let grams = queryGrams(keySlice, filter: contextWordTokens)
+          for gram in grams {
+            contextWordTokens.insert(.init(gram.current))
+          }
           guard !grams.isEmpty else { continue }
           let node = Yukuaki.Node(keyArray4Query: keySlice.representativeKeys, grams: grams)
           segments[position, default: [:]][length] = node

@@ -56,7 +56,10 @@ let package = Package(
     ),
     .executableTarget(
       name: "VanguardLexiconDebugger",
-      dependencies: ["Yukuaki"]
+      dependencies: ["Yukuaki"],
+      resources: [
+        .process("Resources/"),
+      ]
     ),
     .executableTarget(
       name: "VCDataBuilder",

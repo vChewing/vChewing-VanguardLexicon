@@ -274,7 +274,9 @@ enum VerifyRunner {
       },
       config: Yukuaki.Config(maxSegLength: maxChunkLength)
     )
-    try assembler.insertKeys(chain.map { Yukuaki.PossibleKey.singleKey($0) })
+    for key in chain {
+      try assembler.insertKey(Yukuaki.PossibleKey.singleKey(key))
+    }
     return assembler.assembledSentence.map { $0.gram.current }.joined()
   }
 }

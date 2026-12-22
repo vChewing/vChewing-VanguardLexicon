@@ -47,7 +47,7 @@ struct YukuakiPinyinTests {
       ("si4", "ㄙˋ")
     ]
   )
-  func finalsAndZeroInitials(input: String, expected: String) {
+  func finalsAndNullOnset(input: String, expected: String) {
     #expect(Yukuaki.PinyinConverter.bopomofo(fromPinyin: input) == expected)
   }
 

@@ -87,7 +87,7 @@ extension Yukuaki {
     ]
 
     /// 零聲母音節（含 y／w 拼法、嘆詞與鼻音音節）。
-    private static let zeroInitialFinals: [String: String] = [
+    private static let nullOnsetFinals: [String: String] = [
       "a": "ㄚ", "o": "ㄛ", "e": "ㄜ", "ê": "ㄝ", "eh": "ㄝ",
       "ai": "ㄞ", "ei": "ㄟ", "ao": "ㄠ", "ou": "ㄡ",
       "an": "ㄢ", "en": "ㄣ", "ang": "ㄤ", "eng": "ㄥ", "er": "ㄦ",
@@ -114,7 +114,7 @@ extension Yukuaki {
     ]
 
     private static func makeTable() -> [String: String] {
-      var table = zeroInitialFinals
+      var table = nullOnsetFinals
       for (initial, bopomofoInitial) in initials {
         let finals: [String: String]
         switch initial {
